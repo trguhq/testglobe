@@ -503,33 +503,61 @@ pointer keywords removed for host compilation.
   Reference's opcode and parameter words; FIXPT values are 16.16, truncated toward
   zero and saturated, and 200,000 vertex floats must decode without floating point
   to the same words. Counts go through the host interface with the third read kept,
-  known FIFO room is reused, and no word enters a full FIFO. Reads, non-blocking
-  error reads that clear the ERROR register, the bounded flush of a stalled shell,
-  the C600h/C640h/CE00h/CE40h and `PG1281` segments, the halted presence test with
-  its restoration, and silence without a board are checked too. When the presence
-  test fails on PGC memory, the four words it wrote must be restored.
+  known FIFO room is reused, and no word enters a full FIFO. Waits must pause between
+  polls and read the error register, keeping an error that stalls a full FIFO for
+  `iogeterror()`; a shell that takes no word, or sends no reply, must be given up on
+  after ten seconds, and a flush that makes no progress after two. Reads,
+  non-blocking error reads that clear the ERROR register, the
+  C600h/C640h/CE00h/CE40h segments and `PG1281` in hexadecimal with or without `0x`,
+  the halted presence test with its restoration, and silence without a board are
+  checked too. When the presence test fails on PGC memory, the four words it wrote
+  must be restored, and memory with an IBM PGC's marks must not be written at all.
 - **PGC commands:** `tests/mtx_pgc.c` drives `src/mtx_pgc.c` against simulated
   communication areas at C6000h and C6400h, with firmware that parses hexadecimal
   commands by the IBM reference's lengths, switches between ASCII and hexadecimal
-  modes on `CX` and `CA`, answers `FLAGRD`, and reports injected errors. Opcodes,
-  parameters, Reals (integer word first, saturated), 4-bit `LUT` components and quoted
-  `TEXT` must match the reference. Writes must wait for room across the pointer wrap,
-  a full error FIFO that stops the board must be drained, and a board that stops
-  taking commands must end communication by the deadline without overrunning the
-  FIFO. The probe must reject plain memory and an empty address, restoring the flag
-  it tested, and find a board at C6400h. Simulated Matrox boards of types 2 and 0
-  that answer `FLAGRD 30` must get `LUTX` and the two-byte `PROJCT`; a board that does
-  not answer must get `LUT` and the one-byte angle, and the IBM PGC's type 3 must not
-  be asked. `FLAGRD 21` must return the viewport's four Ints. Closing must let queued
-  commands run and restore ASCII mode and error reporting.
-- **PGC timing and restarts:** in a fast-host model the simulated board's processor
-  runs only after the host has paused since its last access, as HOLD stops it during
-  host accesses; the probe, a FIFO wrap and a `FLAGRD` reply must still complete, so
-  every wait must pause between polls. The probe must issue a warm restart, which
-  ends a PG-640A's endless Self-test B5; wait out a cold restart in progress, giving
-  up on one that never ends and finding the next board; and give a board that ignores
-  the warm restart flag its old value back while still discarding stale data. Builds
-  without the pauses or without the warm restart fail these checks.
+  modes on `CX` and `CA`, answers `FLAGRD` (flag 4 with the current color), waits for
+  room for a reply, and reports injected errors. Opcodes, parameters, Reals (integer
+  word first, saturated), 4-bit `LUT` components and quoted `TEXT` must match the
+  reference. Writes must wait for room across the pointer wrap, a full error FIFO that
+  stops the board must be drained, and a board that stops taking commands must end
+  communication by the deadline without overrunning the FIFO. The probe must send
+  `CX`, `COLOR 5Ah`/`FLAGRD 4` and `COLOR A5h`/`FLAGRD 4`, reject plain memory and an
+  empty address, restoring the flag it tested, and find a board at C6400h. Simulated
+  Matrox boards of types 2 and 0 that answer `FLAGRD 30` must get `LUTX` and the
+  two-byte `PROJCT`; a board that does not answer must get `LUT` and the one-byte
+  angle, and a board with IBM's self-test results must count as an IBM PGC, and not
+  be asked, whatever its type byte reads. `FLAGRD 21` must return the viewport's four
+  Ints. Closing must let queued commands run, restore ASCII mode and error reporting,
+  and leave a sixth of a second for a display switch.
+- **PGC timing and restarts:** simulated time counts port reads and accesses, and
+  restart flags and display flags change only at vertical interrupts. In a fast-host
+  model the board's processor runs only after the host has left the bus alone for a
+  while, as HOLD stops it during host accesses; the probe, a FIFO wrap and a `FLAGRD`
+  reply must still complete, so every wait must pause between polls. A board that
+  answers must not be restarted. One that does not must get a warm restart, which
+  ends a PG-640A's endless Self-test B5 and a command left unfinished, and then a cold
+  restart, which frees one that ignores the warm restart flag (giving that flag its
+  old value back). A cold restart in progress must be waited out, giving up on one
+  that never ends and finding the next board, and a board waiting for room in a full
+  read-back FIFO must go on once stale replies are discarded.
+- **PGC bus faults:** the simulator can cut accesses short as a fast PC does: those
+  within three cycles of the last one, a fifth of all accesses at random, or bursts of
+  4, 16 and 32 in a row; a lost write never reaches the area, and a failed read
+  returns FFh, the port value or a random byte. Under each model the board must run
+  exactly the bytes sent, including those whose values a failed read returns, with no
+  byte written over before the board ran it and no error reported. Close spacing must
+  raise the number of port reads from 2 to 3; random failures must leave it at 2 and
+  checking full. On a clean bus, writes must be checked lightly once 2,048 have stuck,
+  and fully again after the first failure. A command read pointer read as FFh while
+  the board is slow, or beyond what was sent, and a read-back write pointer claiming
+  replies not asked for must not be believed; error codes a misread pointer claims
+  must not be reported; and a host read pointer ahead of the board's must step back.
+  `pgc_set_spacing()` (`PGCWAIT`) must hold its value whatever happens, and 0 must
+  restore adaptive spacing.
+- **PGC display switches:** an IBM PGC's display flags must confirm `DISPLA`, which
+  must be sent again when the simulated board ignores it, and a board that stops
+  answering while it shows graphics must get a cold restart back to its emulator
+  display when communication ends.
 
 - **Geometry and palette:** both resolutions, indexed colors, command arguments,
   triangle/quad statistics, and cleanup. Independent view-space facing tests check
@@ -562,9 +590,10 @@ pointer keywords removed for host compilation.
   angle (whose PGC-formula scale must stay within 0.5% of the host camera's), raster
   font, OSD positions and host-transform screen bounds all follow the reported size.
   `bad-resolution` (800 × 400) must stop initialization naming the size. `pgc-1280`
-  sizes a Matrox PG-1280-style board from its `RESETF` viewport, and `pgc-badview`
-  keeps 640 × 480 when the viewport does not start at 0,0. Each PGC profile also
-  checks the board name in the startup report.
+  sizes a Matrox PG-1280-style board from two agreeing `RESETF` viewports;
+  `pgc-badview` keeps 640 × 480 when the viewport does not start at 0,0, and
+  `pgc-viewdiffer` when the two answers differ. An IBM PGC must never be asked. Each
+  PGC profile also checks the board name in the startup report.
 - **PGC driver:** the `pgc`, `pg640a`, `pgc-startup` and `pgc-timeout` profiles
   record the driver's PGC commands with no LIB Shell board present. The board's LUT
   must be saved before the palette changes and graphics shown, all 256 entries must
@@ -576,14 +605,20 @@ pointer keywords removed for host compilation.
   must retry the frame with host transforms and `S` must restore PGC transforms,
   while memory errors and errors from host-projected fills must stop the program. A
   rejected projection at startup must keep graphics with host transforms, and a board
-  that stops answering must be reported and only closed at exit. Otherwise Escape must
-  restore the saved LUT and the display shown at startup.
+  that stops answering must be reported and only closed at exit. In `pgc-outofstep`
+  a `FLAGRD 4` answer other than the current color must stop communication, and
+  `pgc-wait` must pass `PGCWAIT=16` to the PGC module before it opens the board.
+  `PGCWAIT` values from 1 to 1000 must be accepted and others rejected. Otherwise
+  Escape must restore the saved LUT and the display shown at startup through
+  `pgc_show()`.
 - **Replies and errors:** `ioflush()` discards unread replies, so the recorder fails
   any flush while a reply is outstanding. `LSINQ` word counts and payload ordering;
   short malformed replies are drained before failure, while replies longer than 16
   words abandon the connection. Ready words read no clock; one deadline covers every
   wait of a reply, and a backward clock step neither adds time nor restarts it.
   Timeouts and oversized replies must prevent further board commands during cleanup.
+  Reply waits must pause between polls, and a shell the binding has given up on must
+  fail at once, without waiting out the driver's own deadline.
 - **Startup:** the `stale` profile leaves two latched errors (the second reported
   only after the first is read) and old Read FIFO words; startup discards them with
   a stderr warning. Endless stale data is bounded by count and deadline.

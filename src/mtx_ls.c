@@ -26,11 +26,19 @@
  * Unlike the vendor binding, iogeterror() does not first wait for the
  * write FIFO to drain, which deadlocks once a second error stalls the
  * shell, and ioflush() stops waiting when the FIFO makes no progress.
+ * The shell stops while it holds an unread error, so every wait here
+ * reads the ERROR register and keeps what it finds for iogeterror(). Each
+ * read through the host interface interrupts the board's processor, so
+ * every wait pauses between polls by reading port 61h, as the PGC module
+ * does, and gives up after a deadline. Command words themselves go into
+ * the FIFO back to back, as Matrox's library (IOPUTBUF.ASM) and Windows
+ * driver send them: the FIFO is the board's own hardware.
  */
 #include "testglob.h"
 #if defined(DRV_MTX)
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include "mtx_ls.h"
 #include "soft3d.h"
 
@@ -53,9 +61,15 @@
 #define MTX_LS_HALT 0x8000U
 #define MTX_LS_SCRATCH1 0xC0000130UL
 #define MTX_LS_SCRATCH2 0xC0000140UL
-/* ioflush(): consecutive write-FIFO polls without progress, a fraction of
- * a second on an ISA bus, before giving up on a stalled shell. */
-#define MTX_LS_FLUSH_POLLS 65535UL
+/* Deadlines in forward clock ticks: ioflush() without progress, and a
+ * free FIFO word or a reply word. */
+#define MTX_LS_FLUSH_TICKS (2UL * (unsigned long)CLOCKS_PER_SEC)
+#define MTX_LS_WAIT_TICKS (10UL * (unsigned long)CLOCKS_PER_SEC)
+#define MTX_LS_PAUSE_READS 64U
+/* An IBM PGC leaves its board type 3 at 3F8h and self-test results at
+ * 3FCh-3FEh; then its memory at 318h-31Fh is not touched. */
+#define MTX_LS_PGC_TYPE 0x3F8U
+#define MTX_LS_PGC_SELF_TEST 0x3FCU
 
 #ifdef MTX_LS_TEST
 /* Host tests supply the window as a simulated device. */
@@ -67,7 +81,12 @@ extern void mtx_ls_test_write(unsigned int offset, unsigned short value, int byt
 #define MTX_LS_READ8(offset) ((unsigned char)mtx_ls_test_read((offset), 1))
 #define MTX_LS_WRITE8(offset, value) \
     mtx_ls_test_write((offset), (unsigned short)(value), 1)
+extern unsigned char mtx_ls_test_port(void);
+extern clock_t mtx_ls_test_clock(void);
+#define MTX_LS_PORT() mtx_ls_test_port()
+#define MTX_LS_CLOCK() mtx_ls_test_clock()
 #else
+#include <conio.h>
 static volatile unsigned char _far *mtx_ls_window;
 #define MTX_LS_WORD(offset) \
     (*(volatile unsigned short _far *)(mtx_ls_window + (offset)))
@@ -77,6 +96,9 @@ static volatile unsigned char _far *mtx_ls_window;
 #define MTX_LS_READ8(offset) (mtx_ls_window[offset])
 #define MTX_LS_WRITE8(offset, value) \
     (mtx_ls_window[offset] = (unsigned char)(value))
+/* System control port B (61h): reading it changes nothing. */
+#define MTX_LS_PORT() ((unsigned char)inp(0x61))
+#define MTX_LS_CLOCK() clock()
 #endif
 
 /* Segments where the boards can be strapped, each also at +40h. */
@@ -86,12 +108,53 @@ static const unsigned int mtx_ls_segments[] = {
 };
 
 static unsigned int mtx_ls_seg = 0xC600U;
-static int mtx_ls_found;
+static int mtx_ls_found, mtx_ls_stalled;
 /* Write-FIFO words known to be free; re-read when it runs out. */
 static unsigned int mtx_ls_room;
+/* ERROR register bits read while waiting, for the next iogeterror(). */
+static unsigned char mtx_ls_latched;
+
+typedef struct Mtx_ls_wait
+{
+    clock_t previous;
+    unsigned long elapsed;
+    int started;
+} Mtx_ls_wait;
 
 int mtx_ls_present(void) { return mtx_ls_found; }
 unsigned int mtx_ls_segment(void) { return mtx_ls_seg; }
+int mtx_ls_failed(void) { return mtx_ls_stalled; }
+
+void mtx_ls_pause(void)
+{
+    unsigned int i;
+    for (i = 0; i < MTX_LS_PAUSE_READS; ++i) (void)MTX_LS_PORT();
+}
+
+static void mtx_ls_wait_begin(Mtx_ls_wait *wait)
+{
+    wait->elapsed = 0UL;
+    wait->started = FALSE;
+}
+
+/* Pause, then TRUE once limit ticks of forward clock time have passed; a
+ * clock step backward neither ends the wait nor restarts it. */
+static int mtx_ls_wait_over(Mtx_ls_wait *wait, unsigned long limit)
+{
+    clock_t now;
+    mtx_ls_pause();
+    now = MTX_LS_CLOCK();
+    if (now == (clock_t)-1) return TRUE;
+    if (wait->started && now > wait->previous)
+    {
+        if ((unsigned long)(now - wait->previous) >= limit - wait->elapsed)
+            wait->elapsed = limit;
+        else wait->elapsed += (unsigned long)(now - wait->previous);
+    }
+    wait->previous = now;
+    wait->started = TRUE;
+    return wait->elapsed >= limit;
+}
 
 static void mtx_ls_address(unsigned long address)
 {
@@ -107,14 +170,40 @@ static unsigned short mtx_ls_count(unsigned long address)
     return MTX_LS_READ(MTX_LS_HSTDATA);
 }
 
+/* Read and acknowledge a waiting error: the status word's bit 9 says one
+ * is there. */
+static unsigned char mtx_ls_error(void)
+{
+    unsigned char error_bits;
+    mtx_ls_address(MTX_LS_STATUS);
+    if ((MTX_LS_READ(MTX_LS_HSTDATA) & MTX_LS_STATUS_ERROR) == 0U) return 0U;
+    error_bits = MTX_LS_READ8(MTX_LS_ERROR);
+    MTX_LS_WRITE8(MTX_LS_CLEAR, MTX_LS_CLEAR_ERROR);
+    return error_bits;
+}
+
+/* A shell that takes no word within the deadline has stopped: later words
+ * are dropped, and mtx_ls_failed() says so. */
 static void mtx_ls_word(unsigned short word)
 {
+    Mtx_ls_wait wait;
     unsigned short used;
-    if (!mtx_ls_found) return;
-    while (mtx_ls_room == 0U)
+    if (!mtx_ls_found || mtx_ls_stalled) return;
+    if (mtx_ls_room == 0U)
     {
-        used = mtx_ls_count(MTX_LS_WRITE_COUNT);
-        mtx_ls_room = used < MTX_LS_FIFO_WORDS ? MTX_LS_FIFO_WORDS - used : 0U;
+        mtx_ls_wait_begin(&wait);
+        for (;;)
+        {
+            used = mtx_ls_count(MTX_LS_WRITE_COUNT);
+            mtx_ls_room = used < MTX_LS_FIFO_WORDS ? MTX_LS_FIFO_WORDS - used : 0U;
+            if (mtx_ls_room != 0U) break;
+            mtx_ls_latched |= mtx_ls_error();
+            if (mtx_ls_wait_over(&wait, MTX_LS_WAIT_TICKS))
+            {
+                mtx_ls_stalled = TRUE;
+                return;
+            }
+        }
     }
     MTX_LS_WRITE(MTX_LS_IODATA, word);
     --mtx_ls_room;
@@ -204,8 +293,10 @@ void lsinit(short fhandle, short addr)
     const char *setting;
     char *end;
     unsigned long segment;
-    mtx_ls_found = FALSE;
+    unsigned int attempt;
+    mtx_ls_found = mtx_ls_stalled = FALSE;
     mtx_ls_room = 0U;
+    mtx_ls_latched = 0U;
     /* The vendor binding can also write commands to a file; not here. */
     if (fhandle != 0) return;
     switch (addr)
@@ -225,47 +316,61 @@ void lsinit(short fhandle, short addr)
         while (*setting == ' ' || *setting == ',' || *setting == ';' ||
                *setting == '+')
             ++setting;
-        segment = strtoul(setting, &end, 0);
+        segment = strtoul(setting, &end, 16);
         if (end == setting || !mtx_ls_valid_segment(segment)) return;
         mtx_ls_seg = (unsigned int)segment;
     }
 #ifndef MTX_LS_TEST
     mtx_ls_window = (volatile unsigned char _far *)((unsigned long)mtx_ls_seg << 16);
 #endif
+    /* An IBM PGC's own memory is left alone. Its 8-bit bus splits each word
+     * access into two byte cycles back to back, which a fast PC can lose,
+     * so the probe could fail to put the bytes back. A failed read only
+     * spoils a match, so the bytes are read up to three times. */
+    for (attempt = 0; attempt < 3U; ++attempt)
+    {
+        if (MTX_LS_READ8(MTX_LS_PGC_TYPE) == 3U &&
+            MTX_LS_READ8(MTX_LS_PGC_SELF_TEST) == 0x5AU &&
+            MTX_LS_READ8(MTX_LS_PGC_SELF_TEST + 1U) == 0x55U &&
+            MTX_LS_READ8(MTX_LS_PGC_SELF_TEST + 2U) == 0xAAU)
+            return;
+        mtx_ls_pause();
+    }
     mtx_ls_found = mtx_ls_probe();
 }
 
+/* Wait for the command FIFO to drain, servicing errors, until it makes no
+ * progress for MTX_LS_FLUSH_TICKS; then discard unread replies. */
 void ioflush(void)
 {
+    Mtx_ls_wait wait;
     unsigned short used, previous;
-    unsigned long idle;
+    unsigned long words;
     if (!mtx_ls_found) return;
     previous = mtx_ls_count(MTX_LS_WRITE_COUNT);
-    idle = 0UL;
-    while (previous != 0U && idle < MTX_LS_FLUSH_POLLS)
+    mtx_ls_wait_begin(&wait);
+    while (previous != 0U)
     {
+        mtx_ls_latched |= mtx_ls_error();
+        if (mtx_ls_wait_over(&wait, MTX_LS_FLUSH_TICKS)) break;
         used = mtx_ls_count(MTX_LS_WRITE_COUNT);
-        if (used < previous) idle = 0UL;
-        else ++idle;
+        if (used < previous) mtx_ls_wait_begin(&wait);
         previous = used;
     }
     mtx_ls_room = 0U;
     /* Discard unread replies; a full FIFO is 4096 words. */
-    for (idle = 0UL; idle < 2UL * MTX_LS_FIFO_WORDS &&
-                     mtx_ls_count(MTX_LS_READ_COUNT) != 0U; ++idle)
+    for (words = 0UL; words < 2UL * MTX_LS_FIFO_WORDS &&
+                      mtx_ls_count(MTX_LS_READ_COUNT) != 0U; ++words)
         (void)MTX_LS_READ(MTX_LS_IODATA);
 }
 
+/* Errors read while waiting, and any now waiting. */
 short iogeterror(void)
 {
-    unsigned short status;
     unsigned char error_bits;
     if (!mtx_ls_found) return 0;
-    mtx_ls_address(MTX_LS_STATUS);
-    status = MTX_LS_READ(MTX_LS_HSTDATA);
-    if ((status & MTX_LS_STATUS_ERROR) == 0U) return 0;
-    error_bits = MTX_LS_READ8(MTX_LS_ERROR);
-    MTX_LS_WRITE8(MTX_LS_CLEAR, MTX_LS_CLEAR_ERROR);
+    error_bits = (unsigned char)(mtx_ls_latched | mtx_ls_error());
+    mtx_ls_latched = 0U;
     return (short)error_bits;
 }
 
@@ -275,12 +380,23 @@ short rdfifocnt(void)
     return (short)mtx_ls_count(MTX_LS_READ_COUNT);
 }
 
-/* As the vendor's: waits for a word, so call it after rdfifocnt() > 0. */
+/* As the vendor's: waits for a word, so call it after rdfifocnt() > 0. A
+ * word that does not come within the deadline returns 0 and marks the
+ * shell stopped. */
 short iogetw(void)
 {
-    if (!mtx_ls_found) return 0;
+    Mtx_ls_wait wait;
+    if (!mtx_ls_found || mtx_ls_stalled) return 0;
+    mtx_ls_wait_begin(&wait);
     while (mtx_ls_count(MTX_LS_READ_COUNT) == 0U)
-        ;
+    {
+        mtx_ls_latched |= mtx_ls_error();
+        if (mtx_ls_wait_over(&wait, MTX_LS_WAIT_TICKS))
+        {
+            mtx_ls_stalled = TRUE;
+            return 0;
+        }
+    }
     return (short)MTX_LS_READ(MTX_LS_IODATA);
 }
 

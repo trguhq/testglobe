@@ -944,7 +944,8 @@ def main():
         # The binding runs on an 8086, so every profile renders. Without
         # a LIB Shell board it falls back to a PGC-compatible board.
         for profile in mtx_profiles + ("absent", "pgc", "pg640a", "pgc-startup", "pgc-timeout",
-                                       "pgc-1280", "pgc-badview"):
+                                       "pgc-1280", "pgc-badview", "pgc-viewdiffer",
+                                       "pgc-outofstep", "pgc-wait"):
             run([str(output / "matrox"), profile])
 
 

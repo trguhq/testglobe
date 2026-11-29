@@ -228,8 +228,12 @@ static int mtx_read_word(unsigned short *word, unsigned short *errors,
         if (rdfifocnt() > 0)
         {
             *word = (unsigned short)iogetw();
-            return TRUE;
+            if (!mtx_ls_failed()) return TRUE;
         }
+        /* The binding gave up on a shell that stopped taking words. */
+        if (mtx_ls_failed()) return mtx_failure(operation, *errors, TRUE, FALSE);
+        /* Host-interface reads interrupt the board's processor. */
+        mtx_ls_pause();
         (void)mtx_wait_step(wait);
         if (wait->elapsed >= MTX_WAIT_TICKS)
             return mtx_failure(operation, *errors, TRUE, FALSE);
@@ -288,14 +292,27 @@ static int mtx_checkpoint(const char *operation, int recoverable)
 }
 
 /* A PGC answers FLAGRD only after running every earlier command, whose
- * errors are reported by then. */
+ * errors are reported by then. FLAGRD 4 reads the current color, so while
+ * the driver knows it, a different answer is a reply out of step, and
+ * communication can no longer be trusted. */
 static int mtx_pgc_sync(const char *operation, int recoverable)
 {
     unsigned char value;
     unsigned short errors;
+    char message[96];
     if (mtx_io_failed) return FALSE;
     if (!pgc_flagrd(4U, &value, 1U))
         return mtx_failure(operation, (unsigned short)pgc_take_errors(), TRUE, FALSE);
+    if (mtx_color_valid && value != (unsigned char)mtx_color)
+    {
+        mtx_io_failed = TRUE;
+        mtx_color_valid = FALSE;
+        sprintf(message, "PGC %s: reply out of step (color %u read as %u)",
+                operation, (unsigned int)(unsigned char)mtx_color, (unsigned int)value);
+        if (mtx_cleanup_active) fprintf(stderr, "%s\n", message);
+        else error(message);
+        return FALSE;
+    }
     errors = (unsigned short)pgc_take_errors();
     if (errors != 0U) return mtx_failure(operation, errors, FALSE, recoverable);
     return TRUE;
@@ -395,6 +412,7 @@ static int mtx_discard_stale(void)
             continue;
         }
         if (discarded == 0UL) return TRUE;
+        mtx_ls_pause();
         quiet += mtx_wait_step(&wait);
         if (wait.elapsed >= MTX_WAIT_TICKS) break;
         if (quiet >= MTX_STALE_QUIET)
@@ -420,6 +438,21 @@ static int mtx_upload_palette(struct Lutval *palette)
     return TRUE;
 }
 
+/* After the board is released: anything a real board and PC made the
+ * PGC module repeat, which helps judge the spacing a PC needs. */
+static void mtx_pgc_report(void)
+{
+    unsigned long retries, misreads;
+    unsigned int spacing;
+    int light;
+    if (pgc_was_restarted())
+        fprintf(stderr, "PGC: the board stopped answering and was restarted\n");
+    pgc_statistics(&retries, &misreads, &spacing, &light);
+    if (retries != 0UL || misreads != 0UL)
+        fprintf(stderr, "PGC: %lu writes repeated, %lu reads rejected; spacing %u port reads\n",
+                retries, misreads, spacing);
+}
+
 static void TG_ATEXIT_CALL mtx_cleanup(void)
 {
     if (!mtx_initialized)
@@ -428,13 +461,17 @@ static void TG_ATEXIT_CALL mtx_cleanup(void)
     if (mtx_pgc)
     {
         /* The LUT saved with LUTSAV, the display shown at startup, error
-         * reporting and ASCII mode. */
-        if (!mtx_io_failed && !pgc_failed())
+         * reporting and ASCII mode. pgc_show() checks that the board takes
+         * the switch (and, on an IBM PGC, makes it); if contact was lost
+         * while graphics were shown, pgc_close() restarts the board onto
+         * its text display. */
+        if (!pgc_failed())
         {
             if (mtx_palette_saved) pgc_lutint(255U);
-            pgc_displa(mtx_pgc_display);
+            (void)pgc_show(mtx_pgc_display);
         }
         pgc_close();
+        mtx_pgc_report();
         mtx_initialized = FALSE;
         mtx_cleanup_active = FALSE;
         return;
@@ -530,12 +567,25 @@ static void mtx_fifo_option(void)
     mtx_fill_packets = (unsigned int)((bytes - 32UL) / MTX_FILL_BYTES);
 }
 
+/* PGCWAIT fixes the port 61h reads before each PGC access, as in PGCIMG. */
+static void mtx_pgcwait_option(void)
+{
+    const char *setting = getenv("PGCWAIT");
+    char *end;
+    unsigned long reads;
+    if (setting == NULL || *setting == '\0') return;
+    reads = strtoul(setting, &end, 10);
+    if (*end != '\0' || reads < 1UL || reads > 1000UL)
+        error("PGCWAIT must be a number of port reads from 1 to 1000");
+    pgc_set_spacing((unsigned int)reads);
+}
+
 /* pgc_open() has selected hex mode and enabled error reports. LUTSAV keeps
  * the board's LUT for cleanup, which also restores the display it showed. */
 static void mtx_pgc_init(void)
 {
     unsigned char display;
-    unsigned int x1, x2, y1, y2;
+    unsigned int x1, x2, y1, y2, again_x1, again_x2, again_y1, again_y2;
     mtx_initialized = TRUE;
     if (atexit(mtx_cleanup) != 0)
     {
@@ -549,16 +599,24 @@ static void mtx_pgc_init(void)
     }
     mtx_pgc_display = display;
     pgc_resetf();
-    /* RESETF's viewport is the whole screen; a reply that is not keeps
-     * 640 x 480. */
-    if (!pgc_viewport(&x1, &x2, &y1, &y2))
+    /* The IBM PGC's screen is 640 x 480. Other boards report RESETF's
+     * viewport, the whole screen. It is asked twice, since a misread size
+     * would put the globe off the screen; answers that differ, or are not
+     * a whole screen, keep 640 x 480. */
+    if (pgc_ibm()) (void)mtx_screen(DRV_WIN_WIDTH, DRV_WIN_HEIGHT);
+    else
     {
-        (void)mtx_failure("screen inquiry", 0U, TRUE, FALSE);
-        return;
+        if (!pgc_viewport(&x1, &x2, &y1, &y2) ||
+            !pgc_viewport(&again_x1, &again_x2, &again_y1, &again_y2))
+        {
+            (void)mtx_failure("screen inquiry", 0U, TRUE, FALSE);
+            return;
+        }
+        if (x1 != again_x1 || x2 != again_x2 || y1 != again_y1 || y2 != again_y2 ||
+            x1 != 0U || y1 != 0U || x2 >= MTX_MAX_SIDE || y2 >= MTX_MAX_SIDE ||
+            !mtx_screen(x2 + 1U, y2 + 1U))
+            (void)mtx_screen(DRV_WIN_WIDTH, DRV_WIN_HEIGHT);
     }
-    if (x1 != 0U || y1 != 0U || x2 >= MTX_MAX_SIDE || y2 >= MTX_MAX_SIDE ||
-        !mtx_screen(x2 + 1U, y2 + 1U))
-        (void)mtx_screen(DRV_WIN_WIDTH, DRV_WIN_HEIGHT);
     strcpy(drv_name, mtx_pgc_name());
     pgc_lutsav();
     mtx_palette_saved = TRUE;
@@ -585,6 +643,7 @@ void drv_init(int *argc, char **argv)
     {
         /* Without a LIB Shell board, a PGC-compatible board at C6000h or
          * C6400h, such as an IBM PGC or a Matrox PG-640A. */
+        mtx_pgcwait_option();
         if (!pgc_open())
         {
             sprintf(message, "No LIB Shell board at segment %04Xh and no PGC at"
@@ -1180,9 +1239,10 @@ void drv_draw_osd(void)
     drv_format_stats(status);
     drv_append_soft3d_status(status, sizeof(status), mtx_pgc ? "PGC" : "LibShell");
     (void)mtx_text_lines(status, 8, TRUE);
-    if (mtx_pgc) (void)mtx_pgc_sync("OSD text", FALSE);
-    /* The manual does not say text leaves the foreground color unchanged. */
+    /* The manual does not say text leaves the foreground color unchanged,
+     * so the sync after it cannot check the color. */
     mtx_color_valid = FALSE;
+    if (mtx_pgc) (void)mtx_pgc_sync("OSD text", FALSE);
 }
 
 void drv_render(void)
