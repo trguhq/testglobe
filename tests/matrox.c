@@ -157,11 +157,12 @@ static unsigned int fail_world_window, fail_screen_polygon, fail_software_prepar
 static unsigned short injected_v3_error = 1;
 static char osd_text[2048];
 
-/* MTXFIFO, read by the driver's getenv. */
-static char *fifo_setting;
+/* MTXFIFO and PGCWAIT, read by the driver's getenv. */
+static char *fifo_setting, *pgcwait_setting;
 static char *recorded_mtx_getenv(const char *name)
 {
     if (strcmp(name, "MTXFIFO") == 0) return fifo_setting;
+    if (strcmp(name, "PGCWAIT") == 0) return pgcwait_setting;
     return getenv(name);
 }
 /* The driver's own FIFO argument: a group of fills (56 bytes each) and its
@@ -416,6 +417,11 @@ void lsinit(short handle, short address)
 }
 int mtx_ls_present(void) { return init_calls != 0 && !board_absent; }
 unsigned int mtx_ls_segment(void) { return 0xC600U; }
+/* The binding's deadline for a shell that stopped, and its pauses. */
+static int ls_stopped;
+static unsigned long ls_pauses;
+int mtx_ls_failed(void) { return ls_stopped; }
+void mtx_ls_pause(void) { ++ls_pauses; }
 static unsigned int flush_calls;
 /* The binding waits for queued commands and then reads and discards every
  * reply word, so a flush must never separate a command from its reply.
@@ -853,6 +859,12 @@ static int pgc_profile, pgc_board_640a, pgc_timeout, pgc_window_kind;
 static unsigned int pgc_board_type = 3U, pgc_view_x1, pgc_view_y1;
 static unsigned int pgc_open_calls, pgc_close_calls, pgc_sync_calls, pgc_lut_calls;
 static unsigned int pgc_resets, pgc_errors, pgc_injected_code = 10U;
+static unsigned int pgc_viewport_calls, pgc_show_calls, pgc_spacing = 9999U;
+/* FLAGRD 4 reads the board's current color; pgc_out_of_step answers one
+ * request with another value. pgc_view_differs: the second FLAGRD 21
+ * disagrees with the first. */
+static unsigned char pgc_board_color;
+static int pgc_out_of_step, pgc_view_differs;
 static unsigned char pgc_display = 1U;
 static unsigned char pgc_table[256][3], pgc_saved_table[256][3];
 static int pgc_table_saved, pgc_fill_mode, pgc_text_ready, pgc_text_size, pgc_aligned;
@@ -873,7 +885,15 @@ int pgc_open(void)
 unsigned int pgc_segment(void) { return pgc_board_640a ? 0xC640U : 0xC600U; }
 int pgc_matrox(void) { return pgc_board_640a; }
 unsigned int pgc_board(void) { return pgc_board_type; }
+int pgc_ibm(void) { return pgc_board_type == 3U && !pgc_board_640a; }
 int pgc_failed(void) { return pgc_timeout; }
+int pgc_was_restarted(void) { return 0; }
+void pgc_set_spacing(unsigned int reads) { assert(pgc_open_calls == 0); pgc_spacing = reads; }
+void pgc_statistics(unsigned long *retries, unsigned long *misreads,
+                    unsigned int *spacing, int *light)
+{
+    *retries = 0UL; *misreads = 0UL; *spacing = 2U; *light = 0;
+}
 unsigned int pgc_take_errors(void)
 {
     unsigned int errors = pgc_errors;
@@ -886,23 +906,39 @@ int pgc_flagrd(unsigned char flag, unsigned char *reply, unsigned int bytes)
     assert(flag == 4U || flag == 5U);
     ++sync_calls; ++pgc_sync_calls;
     if (pgc_timeout) return FALSE;
-    *reply = flag == 5U ? pgc_display : 1U;
+    *reply = flag == 5U ? pgc_display : pgc_board_color;
+    if (flag == 4U && pgc_out_of_step)
+    {
+        pgc_out_of_step = 0;
+        *reply = (unsigned char)(pgc_board_color + 1U);
+    }
     return TRUE;
 }
 void pgc_close(void) { assert(pgc_open_calls == 1); ++pgc_close_calls; }
+void pgc_displa(unsigned char flag);
+int pgc_show(unsigned char display)
+{
+    assert(pgc_open_calls == 1 && pgc_close_calls == 0 && !pgc_timeout);
+    pgc_displa(display);
+    ++pgc_show_calls;
+    return TRUE;
+}
 void pgc_resetf(void) { assert(!pgc_table_saved); ++pgc_resets; }
 /* FLAGRD 21 after RESETF: the whole screen, unless a profile says not. */
 int pgc_viewport(unsigned int *x1, unsigned int *x2, unsigned int *y1, unsigned int *y2)
 {
     assert(pgc_open_calls == 1 && pgc_close_calls == 0 && pgc_resets == 1);
-    ++sync_calls; ++pgc_sync_calls;
+    /* The IBM PGC's screen is 640 x 480; it is never asked. */
+    assert(!pgc_ibm());
+    ++sync_calls; ++pgc_sync_calls; ++pgc_viewport_calls;
     if (pgc_timeout) return FALSE;
     *x1 = pgc_view_x1; *x2 = test_x2; *y1 = pgc_view_y1; *y2 = test_y2;
+    if (pgc_view_differs && pgc_viewport_calls == 2U) *x2 = test_x2 - 16U;
     return TRUE;
 }
 void pgc_displa(unsigned char flag) { assert(flag <= 1U); pgc_display = flag; }
 void pgc_clears(unsigned char color) { assert(pgc_display == 0U); frame_cleared(color); }
-void pgc_color(unsigned char color) { color_selected(color); }
+void pgc_color(unsigned char color) { color_selected(color); pgc_board_color = color; }
 void pgc_prmfil(unsigned char flag) { assert(flag == 1U); pgc_fill_mode = 1; }
 void pgc_lut(unsigned char index, unsigned char red, unsigned char green,
              unsigned char blue)
@@ -1327,7 +1363,23 @@ static void check_board_errors(void)
      * the real application exits and never resumes a timed-out connection. */
     mtx_initialized = TRUE; mtx_io_failed = FALSE;
     inquiry = inquiry_header = inquiry_remaining = 0;
-    puts("PASS Matrox timeout: bounded FIFO wait and cleanup avoids further commands after lost communication");
+    /* The wait paused between polls, leaving the board's processor alone. */
+    assert(ls_pauses > 0UL);
+    /* A shell the binding has given up on fails at once, without waiting
+     * out the driver's own deadline. */
+    polls = clock_calls;
+    ls_stopped = 1; expected_board_error = 1;
+    if (setjmp(board_error) == 0)
+    {
+        (void)mtx_checkpoint("stopped shell", FALSE);
+        assert(!"A shell the binding gave up on must be reported");
+    }
+    expected_board_error = 0; ls_stopped = 0;
+    assert(strstr(board_message, "communication timeout") != NULL && mtx_io_failed);
+    assert(clock_calls == polls);
+    mtx_initialized = TRUE; mtx_io_failed = FALSE;
+    inquiry = inquiry_header = inquiry_remaining = 0;
+    puts("PASS Matrox timeout: bounded FIFO wait with pauses between polls, at once for a shell the binding gave up on, and cleanup avoids further commands after lost communication");
 
     /* Ready words are read before the clock and need none. Reply lengths
      * are bounded by count, so an always-ready reply still terminates. */
@@ -1841,10 +1893,46 @@ static void check_fifo_option(void)
     puts("PASS Matrox MTXFIFO: 4096-word default (145 fills a group), down to 256 bytes (4), others rejected");
 }
 
+/* PGCWAIT: 1 to 1000 port reads before each PGC access, in decimal. */
+static void check_pgcwait_option(void)
+{
+    static char *valid[3] = { "1", "16", "1000" };
+    static unsigned int reads[3] = { 1U, 16U, 1000U };
+    static char *invalid[5] = { "0", "1001", "2x", "-3", "0x10" };
+    unsigned int i;
+    for (i = 0; i < 3U; ++i)
+    {
+        pgcwait_setting = valid[i];
+        mtx_pgcwait_option();
+        assert(pgc_spacing == reads[i]);
+    }
+    for (i = 0; i < 5U; ++i)
+    {
+        pgcwait_setting = invalid[i];
+        expected_board_error = 1;
+        if (setjmp(board_error) == 0)
+        {
+            mtx_pgcwait_option();
+            assert(!"An invalid PGCWAIT must be rejected");
+        }
+        expected_board_error = 0;
+        assert(strstr(board_message, "PGCWAIT") != NULL);
+    }
+    pgc_spacing = 9999U;
+    pgcwait_setting = "";
+    mtx_pgcwait_option();
+    pgcwait_setting = NULL;
+    mtx_pgcwait_option();
+    assert(pgc_spacing == 9999U);
+    puts("PASS Matrox PGCWAIT: 1 to 1000 port reads fix the PGC spacing, others are rejected, and an unset or empty value leaves it adaptive");
+}
+
 static unsigned char pgc_initial_display = 1U, pgc_original[256][3];
 static void pgc_cleanup_checks(void)
 {
     assert(pgc_close_calls == 1 && allocated_blocks == 0);
+    /* The display goes back through pgc_show(), which checks the switch. */
+    assert(pgc_show_calls == (pgc_timeout ? 0U : 1U));
     if (pgc_timeout)
     {
         /* A board that stopped answering receives nothing more. */
@@ -1873,21 +1961,25 @@ static void pgc_retry_native(void)
 static int pgc_run(const char *profile)
 {
     unsigned int i, codes[3] = { 1U, 4U, 10U };
-    int argc = 1, startup = strcmp(profile, "pgc-startup") == 0;
+    int argc = 1, startup = strcmp(profile, "pgc-startup") == 0, matrox_640;
     char *argv[2];
     argv[0] = "testglob.exe"; argv[1] = NULL;
     board_absent = 1; pgc_profile = 1;
     /* Board types: the IBM ROM's 3, Matrox's 2 (PG-640A) and 0 (PG-1280
      * family); only Matrox boards answer FLAGRD 30. */
-    pgc_board_640a = strcmp(profile, "pg640a") == 0 || strcmp(profile, "pgc-1280") == 0;
-    pgc_board_type = strcmp(profile, "pg640a") == 0 ? 2U :
-                     strcmp(profile, "pgc-1280") == 0 ? 0U : 3U;
+    matrox_640 = strcmp(profile, "pg640a") == 0 || strcmp(profile, "pgc-badview") == 0 ||
+                 strcmp(profile, "pgc-viewdiffer") == 0;
+    pgc_board_640a = matrox_640 || strcmp(profile, "pgc-1280") == 0;
+    pgc_board_type = matrox_640 ? 2U : strcmp(profile, "pgc-1280") == 0 ? 0U : 3U;
     if (strcmp(profile, "pgc-1280") == 0)
     {
         test_x2 = 1279U; test_y2 = 1023U; test_width = 1280U; test_height = 1024U;
     }
-    /* A viewport that is not the whole screen keeps 640 x 480. */
+    /* A viewport that is not the whole screen, or two answers that differ,
+     * keep 640 x 480. */
     if (strcmp(profile, "pgc-badview") == 0) { test_x2 = 1279U; test_y2 = 1023U; pgc_view_x1 = 5U; }
+    if (strcmp(profile, "pgc-viewdiffer") == 0) { test_x2 = 1279U; test_y2 = 1023U; pgc_view_differs = 1; }
+    if (strcmp(profile, "pgc-wait") == 0) pgcwait_setting = "16";
     pgc_display = pgc_initial_display = 1U;
     for (i = 0; i < 256; ++i)
     {
@@ -1908,7 +2000,10 @@ static int pgc_run(const char *profile)
     assert(strcmp(drv_name, pgc_board_type == 2U ? "Matrox PG-640A (PGC)" :
                             pgc_board_type == 0U ? "Matrox PG-1280 (PGC)" : "IBM PGC") == 0);
     assert(mtx_width == test_width && mtx_height == test_height);
-    puts("PASS PGC detection: without a LIB Shell board, a PGC-compatible board is opened, named, sized from its RESETF viewport, its LUT saved and graphics shown");
+    /* The IBM PGC is 640 x 480; other boards are asked twice. */
+    assert(pgc_viewport_calls == (pgc_ibm() ? 0U : 2U));
+    assert(pgc_spacing == (pgcwait_setting != NULL ? 16U : 9999U));
+    puts("PASS PGC detection: without a LIB Shell board, a PGC-compatible board is opened, named, sized (an IBM PGC at 640 x 480, others from two agreeing RESETF viewports), its LUT saved and graphics shown");
     if (startup) { pgc_injected_code = 1U; fail_v3_projection = 1U; }
     assert(drv_init_window(0, 0, 0, 0));
     assert(drv_win_width == test_width && drv_win_height == test_height);
@@ -1948,6 +2043,24 @@ static int pgc_run(const char *profile)
     assert(!drv_soft3d_active);
     render_and_check(512, test_earth_data(32));
     puts("PASS PGC host transforms: POLY in a pixel window counted from the lower left, S restores PGC transforms");
+    if (strcmp(profile, "pgc-outofstep") == 0)
+    {
+        /* FLAGRD 4 reads the current color: another answer is a reply out
+         * of step, and communication is not trusted after it. */
+        pgc_out_of_step = 1;
+        expected_board_error = 1;
+        if (setjmp(board_error) == 0)
+        {
+            drv_render();
+            assert(!"A reply out of step must be reported");
+        }
+        expected_board_error = 0;
+        assert(strstr(board_message, "reply out of step") != NULL && mtx_io_failed);
+        puts("PASS PGC reply check: a FLAGRD 4 answer other than the current color stops communication");
+        mtx_keyboard(27);
+        assert(!"Escape must terminate the application");
+        return 1;
+    }
     if (strcmp(profile, "pgc-timeout") == 0)
     {
         pgc_timeout = 1;
@@ -2051,7 +2164,10 @@ int main(int process_argc, char **process_argv)
                strcmp(process_argv[1], "pgc-startup") == 0 ||
                strcmp(process_argv[1], "pgc-timeout") == 0 ||
                strcmp(process_argv[1], "pgc-1280") == 0 ||
-               strcmp(process_argv[1], "pgc-badview") == 0);
+               strcmp(process_argv[1], "pgc-badview") == 0 ||
+               strcmp(process_argv[1], "pgc-viewdiffer") == 0 ||
+               strcmp(process_argv[1], "pgc-outofstep") == 0 ||
+               strcmp(process_argv[1], "pgc-wait") == 0);
         return pgc_run(process_argv[1]);
     }
     if (board_absent)
@@ -2093,7 +2209,7 @@ int main(int process_argc, char **process_argv)
     /* Main owns the scene; native cleanup remains registered afterward. */
     assert(atexit(globe_free) == 0);
     drv_ext_init();
-    if (process_argc == 1) check_fifo_option();
+    if (process_argc == 1) { check_fifo_option(); check_pgcwait_option(); }
     assert(!drv_soft3d_requested && !drv_soft3d_active);
     assert(GLOBE_DEFAULT_LONGITUDE == 32);
     assert(drv_colormapped && !drv_texture_avail && !drv_texture_enabled);

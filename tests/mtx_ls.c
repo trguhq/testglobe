@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include "testglob.h"
 #include "mtx_ls.h"
 
@@ -47,6 +48,20 @@ static unsigned long accesses;
 /* A PGC-style board: the whole window is plain shared memory. */
 static int ram_window;
 static unsigned short ram[512];
+static unsigned long ram_writes;
+/* Port 61h reads (the binding's pauses) and the clock they advance: two
+ * microseconds each. error_stalls: the shell takes no word while it holds
+ * an unread error. */
+static unsigned long port_reads;
+static clock_t now;
+static int error_stalls;
+unsigned char mtx_ls_test_port(void)
+{
+    ++port_reads;
+    now += (clock_t)(2.0 * CLOCKS_PER_SEC / 1000000.0 + 0.5);
+    return 0x30U;
+}
+clock_t mtx_ls_test_clock(void) { return now; }
 
 static unsigned short count_for(unsigned long address)
 {
@@ -57,7 +72,7 @@ static unsigned short count_for(unsigned long address)
         if (write_script_next < write_script_length)
             return write_script[write_script_next++];
         used = (unsigned short)write_used;
-        if (board_drains) write_used = 0U;
+        if (board_drains && !(error_stalls && error_pending)) write_used = 0U;
         return used;
     }
     if (read_delay != 0U) { --read_delay; return 0; }
@@ -71,11 +86,15 @@ unsigned short mtx_ls_test_read(unsigned int offset, int bytes)
     if (ram_window)
     {
         assert(offset < 1024U);
-        return bytes == 1 ? (unsigned short)(ram[offset / 2U] & 0xFFU) : ram[offset / 2U];
+        if (bytes == 1)
+            return (unsigned short)((ram[offset / 2U] >> (offset % 2U * 8U)) & 0xFFU);
+        return ram[offset / 2U];
     }
     if (board_absent) return bytes == 1 ? 0xFFU : 0xFFFFU;
     if (bytes == 1)
     {
+        /* The IBM PGC marks: a LIB Shell board shows none of them. */
+        if (offset == 0x3F8U || (offset >= 0x3FCU && offset <= 0x3FEU)) return 0;
         assert(offset == 0x3B0U);
         ++error_reads;
         return error_register;
@@ -123,6 +142,7 @@ void mtx_ls_test_write(unsigned int offset, unsigned short value, int bytes)
     {
         assert(offset < 1024U && bytes == 2);
         ram[offset / 2U] = value;
+        ++ram_writes;
         return;
     }
     if (board_absent) return;
@@ -209,7 +229,12 @@ static void check_presence(void)
     lsinit(0, 1); assert(mtx_ls_present() && mtx_ls_segment() == 0xD240U);
     assert(setenv("PG1281", "0xC680", 1) == 0);
     lsinit(0, 1); assert(!mtx_ls_present());
-    assert(setenv("PG1281", "C600", 1) == 0);
+    /* Hexadecimal, with or without 0x, as in Matrox's documentation. */
+    assert(setenv("PG1281", "CE40", 1) == 0);
+    lsinit(0, 1); assert(mtx_ls_present() && mtx_ls_segment() == 0xCE40U);
+    assert(setenv("PG1281", "c600", 1) == 0);
+    lsinit(0, 1); assert(mtx_ls_present() && mtx_ls_segment() == 0xC600U);
+    assert(setenv("PG1281", "segment", 1) == 0);
     lsinit(0, 1); assert(!mtx_ls_present());
     assert(unsetenv("PG1281") == 0);
     scratch_stuck = 1;
@@ -231,9 +256,18 @@ static void check_presence(void)
     lsinit(0, 1); assert(!mtx_ls_present());
     assert(ram[0x318 / 2] == 0x1111U && ram[0x31A / 2] == 0x2222U);
     assert(ram[0x31C / 2] == 0x3333U && ram[0x31E / 2] == 0x4444U);
+    /* An IBM PGC's board type 3 and self-test results: its memory is not
+     * written at all. */
+    ram[0x3F8 / 2] = 0x0103U;
+    ram[0x3FC / 2] = 0x555AU; ram[0x3FE / 2] = 0x00AAU;
+    ram_writes = 0UL;
+    lsinit(0, 1); assert(!mtx_ls_present() && ram_writes == 0UL);
+    /* A board type without the self-test results is probed as before. */
+    ram[0x3FC / 2] = 0;
+    lsinit(0, 1); assert(!mtx_ls_present() && ram_writes != 0UL);
     ram_window = 0;
     lsinit(0, 1); assert(mtx_ls_present());
-    puts("PASS LibShell binding presence: C600h/C640h/CE00h/CE40h, PG1281 override and validation, halted scratch test with restoration, no access without a board, and PGC shared memory restored after a failed test");
+    puts("PASS LibShell binding presence: C600h/C640h/CE00h/CE40h, PG1281 override in hex with or without 0x and validation, halted scratch test with restoration, no access without a board, PGC shared memory restored after a failed test, and an IBM PGC left untouched");
 }
 
 static void check_commands(void)
@@ -366,10 +400,32 @@ static void check_flow_control(void)
     write_used = 4095U;
     krgcdi();
     assert(write_count_reads == 4UL && sent_count == 7U && !write_while_full);
-    /* Each count read sets the address and keeps the third read. */
-    assert(count_triples == 4U);
-    board_drains = 1;
-    puts("PASS LibShell binding flow control: counts read through the host interface (third read kept), known room reused, and no word written into a full FIFO");
+    /* Each count read sets the address and keeps the third read; the
+     * waits pause between polls and read the error status. */
+    assert(count_triples == 4U && port_reads >= 2UL * 64UL && status_reads == 2U);
+    /* A full FIFO behind an unread error: the wait reads the error, which
+     * lets the shell go on, and keeps it for iogeterror(). */
+    board_drains = 1; error_stalls = 1;
+    error_pending = 1; error_register = 0x04;
+    write_used = 4096U; write_script = NULL; write_script_length = 0;
+    krgcdi();
+    assert(!mtx_ls_failed() && !error_pending && error_clears == 1U && sent_count == 8U);
+    assert(iogeterror() == 0x04 && iogeterror() == 0);
+    /* A shell that never takes a word: the binding gives up after its
+     * deadline and drops what follows. */
+    lsinit(0, 1);
+    board_drains = 0; write_used = 4096U;
+    now = 0;
+    krgcdi();
+    assert(mtx_ls_failed() && sent_count == 8U);
+    assert((double)now >= 10.0 * CLOCKS_PER_SEC && (double)now < 10.1 * CLOCKS_PER_SEC);
+    accesses = 0UL;
+    krgcdi(); v3mdid();
+    assert(accesses == 0UL && iogetw() == 0);
+    lsinit(0, 1);
+    assert(mtx_ls_present() && !mtx_ls_failed());
+    board_drains = 1; error_stalls = 0;
+    puts("PASS LibShell binding flow control: counts read through the host interface (third read kept), known room reused, no word written into a full FIFO, pauses and error service between polls, and a deadline for a shell that stops");
 }
 
 static void check_reads_and_errors(void)
@@ -383,6 +439,9 @@ static void check_reads_and_errors(void)
     assert((unsigned short)iogetw() == 0x1234);
     assert((unsigned short)iogetw() == 0xFEDC);
     assert(rdfifocnt() == 0);
+    /* iogetw() read the status while it waited for each word. */
+    assert(status_reads == 2U && error_reads == 0U);
+    status_reads = 0U;
     /* Errors: no register access without the status bit; with it, the
      * byte is returned and cleared, without waiting for the write FIFO. */
     write_used = 100U;
@@ -397,15 +456,25 @@ static void check_reads_and_errors(void)
     reply_count = 3; reply_next = 0;
     ioflush();
     assert(reply_next == 3U && rdfifocnt() == 0);
-    /* A stalled shell never drains its FIFO: the wait ends without progress,
-     * and an endless reply stream is bounded at two FIFOs. */
+    /* A stalled shell never drains its FIFO: the wait ends after two
+     * seconds without progress, and an endless reply stream is bounded at
+     * two FIFOs. */
     write_used = 9U; write_count_reads = 0UL; reply_reads = 0UL;
     board_drains = 0; endless_replies = 1;
+    now = 0;
     ioflush();
-    assert(write_count_reads == 65536UL && reply_reads == 2UL * FIFO_WORDS);
+    assert((double)now >= 2.0 * CLOCKS_PER_SEC && (double)now < 2.1 * CLOCKS_PER_SEC);
+    assert(write_count_reads > 1000UL && reply_reads == 2UL * FIFO_WORDS);
     board_drains = 1; endless_replies = 0;
+    /* A reply that never comes: iogetw() gives up after its deadline. */
+    reply_count = reply_next = 0; read_delay = 0xFFFFFFFFU;
+    now = 0;
+    assert(iogetw() == 0 && mtx_ls_failed());
+    assert((double)now >= 10.0 * CLOCKS_PER_SEC);
+    read_delay = 0;
+    lsinit(0, 1);
     (void)stalled;
-    puts("PASS LibShell binding reads: word counts, waiting single-word reads, non-blocking error reads that clear the ERROR register, and a bounded flush of a stalled shell");
+    puts("PASS LibShell binding reads: word counts, waiting single-word reads, non-blocking error reads that clear the ERROR register, a flush that gives up on a stalled shell, and a deadline for a reply that never comes");
 }
 
 int main(void)

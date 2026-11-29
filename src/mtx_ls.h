@@ -28,8 +28,9 @@ struct Lutval
 };
 
 /* Communication. lsinit(0, 1..4) selects segment C600h, C640h, CE00h or
- * CE40h, or the first segment in the PG1281 environment variable, and
- * checks that a board answers there. */
+ * CE40h, or the first segment in the PG1281 environment variable (in hex,
+ * with or without 0x), and checks that a board answers there. A window
+ * holding an IBM PGC's marks is not probed. */
 extern void lsinit(short fhandle, short addr);
 extern void ioflush(void);
 extern short iogeterror(void);
@@ -85,5 +86,11 @@ extern void v3vwrpt(double x, double y, double z);
  * whether the last lsinit found a board, and the segment it checked. */
 extern int mtx_ls_present(void);
 extern unsigned int mtx_ls_segment(void);
+/* The shell took no command word, or sent no reply word, within the
+ * binding's deadline; later words are dropped. */
+extern int mtx_ls_failed(void);
+/* The pause between polls: 64 reads of port 61h, ISA I/O cycles that
+ * leave the board's processor alone whatever the CPU speed. */
+extern void mtx_ls_pause(void);
 
 #endif /* mtx_ls_h */

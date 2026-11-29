@@ -16,21 +16,35 @@
 #include "soft3d.h"
 
 /* Find a board that answers at C6000h, then C6400h: switch it to hex
- * mode, enable error reports and discard stale replies and errors. */
+ * mode, enable error reports and discard stale replies and errors. A
+ * board that answers is not restarted; one that does not gets a warm,
+ * then a cold restart. */
 extern int pgc_open(void);
 extern unsigned int pgc_segment(void);
+/* Fix the port 61h reads made before each access (PGCWAIT), instead of
+ * starting at 2 and adapting; 0 adapts again. Call before pgc_open(). */
+extern void pgc_set_spacing(unsigned int reads);
+/* Writes repeated and reads rejected since pgc_open(), the spacing now,
+ * and whether writes are being checked lightly. */
+extern void pgc_statistics(unsigned long *retries, unsigned long *misreads,
+                           unsigned int *spacing, int *light);
 /* A Matrox board: a board type other than the IBM PGC's 3 at 3F8h, and an
  * answer to Matrox's FLAGRD 30. It takes 8-bit LUTX entries and a
  * two-byte PROJCT angle. */
 extern int pgc_matrox(void);
 /* The board-type byte at 3F8h: 0 PG-1280 family, 1 PG-640, 2 PG-640A,
- * 3 IBM PGC, 4 SM-640 (PG-640A manual, IBM ROM); others are unknown. */
+ * 3 IBM PGC, 4 SM-640 (PG-640A manual, IBM ROM); others are unknown. IBM's
+ * self-test results at 3FBh make it 3 whatever the byte reads. */
 extern unsigned int pgc_board(void);
+/* An IBM PGC: type 3, which is not asked for Matrox's flag 30. Its screen
+ * is 640 x 480 and its display flags at 30Ch-30Dh show a DISPLA switch. */
+extern int pgc_ibm(void);
 /* The board stopped taking commands or answering within the deadline;
  * later commands are dropped. */
 extern int pgc_failed(void);
 /* Error codes reported since the last call: bit n for code n (1 range,
- * 3 memory, 4 overflow, 6 opcode, 10 area fill; larger codes set bit 15). */
+ * 3 memory, 4 overflow, 6 opcode, 10 area fill). The board reports codes
+ * 1 to 11; anything else is a misread and is not reported. */
 extern unsigned int pgc_take_errors(void);
 /* Send FLAGRD flag and read its reply bytes; FALSE on timeout. */
 extern int pgc_flagrd(unsigned char flag, unsigned char *reply,
@@ -38,8 +52,16 @@ extern int pgc_flagrd(unsigned char flag, unsigned char *reply,
 /* FLAGRD 21: the viewport, whose RESETF default is the whole screen. */
 extern int pgc_viewport(unsigned int *x1, unsigned int *x2,
                         unsigned int *y1, unsigned int *y2);
-/* Let queued commands run, restore error reporting and ASCII mode. */
+/* DISPLA, then wait for the board to take it; an IBM PGC must also show
+ * the switch in its display flags, and is asked once more if not. FALSE
+ * if the board stopped answering or did not switch. */
+extern int pgc_show(unsigned char display);
+/* Let queued commands run, restore error reporting and ASCII mode. If the
+ * board stopped answering while it showed graphics, set its cold restart
+ * flag so that it starts afresh on its text display. */
 extern void pgc_close(void);
+/* pgc_close() restarted a board that had stopped answering. */
+extern int pgc_was_restarted(void);
 
 extern void pgc_resetf(void);
 extern void pgc_displa(unsigned char flag);

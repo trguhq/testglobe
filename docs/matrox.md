@@ -15,6 +15,15 @@ and one of these boards with 256 colors, at 640 × 480 up to 2048 × 2048:
 
 The driver uses the board's whole screen at the resolution the board reports.
 
+Keep BIOS shadowing and caching (often labeled video BIOS shadow or cacheable) and
+memory managers off every address the board decodes. For a PGC-compatible board that
+is C6000h–C67FFh, which covers both of its addresses (for EMM386, `X=C600-C67F`). A
+LIB Shell board decodes 8 KB or more from its segment, so exclude C6000h–C7FFFh, as
+Matrox's own drivers require (for EMM386, `X=C600-C7FF`; for a board moved with
+`PG1281`, 8 KB from its segment). `X=C600-C7FF` suits every board at C600h. Without
+these exclusions the PC reads a copy of the communication area or its writes miss the
+board, and the board is not found or misreads its commands.
+
 No Matrox SDK is needed: `src/mtx_ls.c` implements the LibShell calls the driver
 uses directly on the board, and `src/mtx_pgc.c` sends PGC commands, as described
 under [Board interface](#board-interface). A Microsoft-compatible DOS mouse driver
@@ -25,31 +34,39 @@ enables dragging; the keyboard controls work without one. A
 
 The driver looks for a LIB Shell board first, at segment C600h or at the first
 segment listed in the `PG1281` environment variable, as Matrox's own binding does
-(for example `set PG1281=0xCE00`). If none answers, it looks for a PGC-compatible
-board at C6000h and then C6400h. The LIB Shell test goes first because it is the
-less intrusive one: it touches only four words at offsets 318h–31Eh, which lie in the
-PGC communication area's unused bytes, and puts them back if no board answers. The
-PGC test changes a flag in the communication area and sends commands. If neither
-board answers, the driver names both addresses and stops before drawing anything.
+(for example `set PG1281=0xCE00`, or `CE00`; the value is hexadecimal). If none
+answers, it looks for a PGC-compatible board at C6000h and then C6400h. The LIB Shell
+test goes first because it is the less intrusive one: it touches only four words at
+offsets 318h–31Eh, which lie in the PGC communication area's unused bytes, and puts
+them back if no board answers. Where an IBM PGC's marks are present (board type 3 at
+3F8h and its self-test results at 3FCh–3FEh), it does not touch them at all: the
+PGC's 8-bit bus splits each word access into two byte cycles back to back, which a
+fast PC can lose, so the words might not be put back. The PGC test changes a flag in
+the communication area and sends commands. If neither board answers, the driver names
+both addresses and stops before drawing anything.
 
 The byte at offset 3F8h of a PGC's communication area names the board. The PG-640A
 manual lists Matrox's types: 0 for the PG-1280, PG-1280A and PG-1280A/8, 1 for the
 PG-640, 2 for the PG-640A and 4 for the SM-640, with 3 "not used". The IBM PGC's ROM
-writes 3 there (and 1 at 3F9h) when it finishes initializing. A board other than
-type 3 that answers `FLAGRD 30`, a flag only Matrox's firmware has, is treated as a
-Matrox board and gets Matrox's command forms; anything else gets IBM's. An IBM PGC is
-not asked, and a board without the flag answers only the request that follows it, so
-the test is safe either way. The startup report names the board (for example
+writes 3 there (and 1 at 3F9h) when it finishes initializing, after its self-test
+results A5 5A 55 AA at 3FBh–3FEh. Those results make a board an IBM PGC whatever its
+type byte reads, so a misread type cannot send IBM's firmware Matrox's command forms;
+both are read until they agree with themselves. A board other than type 3 that answers
+`FLAGRD 30`, a flag only Matrox's firmware has, is treated as a Matrox board and gets
+Matrox's command forms; anything else gets IBM's. An IBM PGC is not asked, and a
+board without the flag answers only the request that follows it, so the test is safe
+either way. The startup report names the board (for example
 `IBM PGC` or `Matrox PG-640A (PGC)`), and the status line shows `LibShell` or `PGC`.
 
 ### Screen size
 
 A LIB Shell board reports its visible width and height, and the number of colors it
-can show at once, in the first three words of its `LSINQSYS` reply. On a PGC, the
-driver reads the viewport with `FLAGRD 21` after `RESETF`, whose default viewport is
-the entire screen in both manuals; the IBM ROM range-checks the viewport against
-639 × 479 and keeps that as its default. A reply that does not start at 0,0 keeps
-640 × 480. Sizes from 640 × 480 to 2048 × 2048 are accepted; a LIB Shell board
+can show at once, in the first three words of its `LSINQSYS` reply. The IBM PGC's
+screen is 640 × 480, and its ROM range-checks the viewport against 639 × 479. Other
+PGC-compatible boards are asked: the driver reads the viewport with `FLAGRD 21` after
+`RESETF`, whose default viewport is the entire screen in both manuals, twice, since a
+misread size would put the globe off the screen. Answers that differ, or do not start
+at 0,0, keep 640 × 480. Sizes from 640 × 480 to 2048 × 2048 are accepted; a LIB Shell board
 reporting anything else, or fewer than 256 colors, stops the program with the size
 it reported.
 
@@ -129,7 +146,9 @@ double quotes, so any in the OSD are sent as single quotes.
 ## Board interface
 
 The LIB Shell runs on the board's TMS34010 graphics processor. The host reaches it
-through a 1 KB window at the board's segment. The window begins with the same
+through a window at the board's segment; the board decodes 8 KB or more there
+(Matrox's Windows 3.1 driver maps 12 KB, with a 4 KB window into video memory at
+1000h), and the driver uses the first 1 KB. That kilobyte begins with the same
 communication area as the IBM PGC; LibShell's registers follow it: the processor's
 host-interface address, data and control words at offsets 318h–31Eh, the FIFO data
 entry at 320h, and the 8-bit ERROR register at 3B0h. Matrox's library source gives
@@ -142,7 +161,14 @@ binding halts the processor briefly to check that two of its scratch registers k
 test patterns, as Matrox's `lsinit` does; if they do not, the driver looks for a
 PGC-compatible board instead. Matrox's `iogeterror()` first waits for the command
 FIFO to drain, sending a no-op each time, so a shell stalled on two unread errors can
-hang it; `src/mtx_ls.c` reads the error register without waiting.
+hang it; `src/mtx_ls.c` reads the error register without waiting. Command words go
+into the FIFO back to back, as Matrox's library (`IOPUTBUF.ASM`) and Windows driver
+send them, since the FIFO is the board's own hardware. Each read through the host
+interface interrupts the board's processor, so every wait (for FIFO room, a reply
+word or a flush) pauses between polls by reading port 61h, as on a PGC, and reads the
+error register, since the shell stops while it holds an unread error; errors it finds
+are kept for the next `iogeterror()`. A shell that takes no word, or sends no reply,
+for ten seconds is given up on, and the driver reports a communication timeout.
 
 A PGC-compatible board takes commands through its 1 KB communication area: a
 256-byte command FIFO at offset 0, a readback FIFO at 100h and an error FIFO at 200h,
@@ -151,28 +177,41 @@ and the error-reporting flag at 308h. The driver switches the board to hexadecim
 commands with `CX`, sends each command in the form the IBM *Technical Reference*
 gives (a PG-640A gets its own form where its manual differs, as for `PROJCT` and
 `LUTX`), and keeps track of the board's read pointer, so it waits only when the FIFO
-is full. Coordinates are Reals, 16.16 with the integer word first; vertices are
-converted from their IEEE bits without floating-point arithmetic.
+is full, and then until 16 bytes are free. It keeps its own copy of each pointer the
+host owns (the command write pointer and the read-back and error read pointers)
+rather than reading them back. Coordinates are Reals, 16.16 with the integer word
+first; vertices are converted from their IEEE bits without floating-point arithmetic.
 
-To find a board, `src/mtx_pgc.c` checks that the error-reporting flag holds two test
-values. If the cold restart flag (306h) is 1, a restart is still running its
-self-tests, and the driver waits up to 15 seconds for the board to clear it. It then
+To find a board, `src/mtx_pgc.c` checks that the error-reporting flag, which the
+board itself only reads, holds two test values. If the cold restart flag (306h) is 1,
+a restart is still running its self-tests, and the driver waits up to 15 seconds for
+the board to clear it. It then discards replies and errors left by a previous
+program (a board whose read-back FIFO is full waits in the middle of a command), waits
+for the board's command pointers to agree, and starts there. It sends `CX`, then
+`COLOR 5Ah` and `FLAGRD 4`, which must read back 5Ah, then `COLOR A5h` and `FLAGRD 4`,
+which must read back A5h; older replies are skipped, and none can pass both. A board
+that answers is not restarted: the firmware acts on a restart flag at its next
+vertical interrupt, so a restart landing among the commands that follow would garble
+them.
+
+A board that does not answer within two seconds gets a warm restart: the driver
 writes 1 to the warm restart flag (307h), which, in the PG-640A manual's words, halts
 command lists, DMA transfers and Self-test B and resets the FIFO pointers; the board
 clears the flag when done. That matters on a PG-640A with its self-test switch on:
-the last test of Self-test B exercises the FIFOs until the host writes this flag,
-so the board answers no commands until then. The IBM manual lists the flag without
+the last test of Self-test B exercises the FIFOs until the host writes this flag, so
+the board answers no commands until then. The IBM manual lists the flag without
 describing it, but the IBM ROM does the same: an interrupt handler that finds 307h
 set resets all six FIFO pointers to 0, clears the flag and restarts its command loop.
-Writing 306h makes the ROM restart from its power-up entry, and it clears both flags
-when initialization ends. A board that leaves the warm restart flag set for two
-seconds gets its old value back and is probed as before. The driver then discards
-replies and errors left by a previous program, sends `CX` and waits for the answer to
-`FLAGRD 4`: ten seconds after an acknowledged warm restart, otherwise two. A board
-that fails is left with its flags restored, and the next address is tried. At startup
-the driver reads the displayed screen with `FLAGRD 5`, saves the board's LUT with
-`LUTSAV`, reads the screen size, shows graphics with `DISPLA 0` and enables error
-reporting.
+A board that leaves the flag set for two seconds gets its old value back. The driver
+then asks again, for ten seconds after an acknowledged restart and two otherwise. A
+board that still does not answer gets a cold restart, which makes the ROM restart
+from its power-up entry and clear both flags when initialization ends; that also
+frees a board stuck in the middle of a command. After either restart, error reporting
+is enabled again. A board that fails all of this is left with its error-reporting
+flag restored, and the next address is tried. Memory that holds values but has no
+board behind it takes about 16 seconds to give up on. At startup the driver reads the
+displayed screen with `FLAGRD 5`, saves the board's LUT with `LUTSAV`, finds the
+screen size, shows graphics with `DISPLA 0` and enables error reporting.
 
 ### IBM PGC on fast machines
 
@@ -184,20 +223,62 @@ board's local bus. While the host reads or writes the area, the board's processo
 stopped. A host that polls a FIFO pointer in a tight loop therefore slows the board
 in proportion to how little time it spends between accesses. On a 4.77 MHz PC the
 loop's own instructions leave the board most of the bus; a fast CPU can keep it
-stopped almost continuously, so the command being waited for never finishes.
-
-Every wait in `src/mtx_pgc.c` (for FIFO room, replies, a restart flag or the final
-drain) therefore pauses between polls by reading port 61h, which changes nothing,
-64 times. ISA I/O cycles take about a microsecond whatever the CPU speed, so the
-board gets the bus for all but a few percent of the wait, and the timing no longer
+stopped almost continuously, so the command being waited for never finishes. Every
+wait in `src/mtx_pgc.c` (for FIFO room, replies, a restart flag, a display switch or
+the final drain) therefore pauses between polls by reading port 61h, which changes
+nothing, 64 times. ISA I/O cycles take about a microsecond whatever the CPU speed, so
+the board gets the bus for all but a few percent of the wait, and the timing no longer
 depends on the CPU. The deadlines use `clock()`, not loop counts.
 
-Software cannot fix two other hazards of fast machines. BIOS options that shadow or
-cache C0000h–C7FFFh (often labeled video BIOS shadow) cover the communication area:
-writes then miss the board, or reads return stale values, and the board is not found
-or stops answering. Disable shadowing and caching for C4000h–C7FFFh. The board also
-stretches every host cycle through I/O CH RDY, which some fast ISA bus settings
-handle poorly; an 8 MHz ISA clock is the safe setting if the board is unreliable.
+Accesses must also not follow each other too closely. After each one the board takes
+a few hundred nanoseconds to give the bus back to its 8088, and its host logic judges
+an access only by the 8088's hold acknowledge, so an access arriving within that time
+can end without reaching the board's RAM: the write is lost, or the read returns what
+is left on the PC's data bus, FFh or the value of the last port read. An XT never makes
+accesses that close together; a 386 does. These findings come from
+[PGCIMG](https://github.com/trguhq/pgcimg), which shows pictures on the same boards
+and was tried on a 386 with an IBM PGC, a PG-640A and a PG-641; on that 386, about one
+write to the IBM PGC in twelve was still lost at a spacing of 64 port reads. The
+driver handles both, as PGCIMG does:
+
+- **Spacing.** Port 61h is read twice before every access. If one access fails twelve
+  times in a row, the count rises by a quarter, up to 16, and again every four more
+  failures; after 256 writes with no further rise it goes back to 2, and waits twice as
+  long before going back again if accesses then fail at once. `set PGCWAIT=n` (1 to
+  1000) fixes the count instead.
+- **Checked writes.** Every byte written must read back correctly twice, or it is
+  written again, pausing longer each time. Once 2,048 writes in a row have stuck at
+  the first try, one read-back after one port read is enough; the first failure brings
+  back full checking. A board that never fails, such as a Matrox board, runs lightly
+  checked almost all the time. Every byte testglobe sends is a command or a parameter
+  the board interprets, so none is ever sent unchecked.
+- **Careful reads.** Every byte read must read the same three times in a row. A byte
+  that reads as FFh or as the last port value may be rubbish; it is believed only once
+  it reads the same eight times, a pause apart. While the board is busy, failed reads
+  can come in a long burst that returns the same rubbish however often a byte is
+  read, so these reads count only while the error-reporting flag reads as the 1 the
+  driver wrote, which no failed read returns. A command byte with such a value, or one
+  that needed retrying, is checked again in the same way just before the board is told
+  about it.
+- **Pointers that cannot be right.** The board's command read pointer only moves
+  forward, and never past what it was given, so any other value counts as no
+  progress; believing it would let new commands overwrite ones the board has not run
+  yet. The read-back write pointer may not claim more replies than were asked for, and
+  error codes outside 1 to 11 are misreads, not errors. If a host read pointer is ever
+  found just ahead of the board's write pointer, which to the board is a full FIFO, it
+  steps back.
+- **Replies in step.** `FLAGRD 4` reads the current color, so each frame's
+  confirmation also checks that the answer matches the color the driver last set. A
+  different answer means communication can no longer be trusted, and the program
+  stops with a "reply out of step" message.
+
+When the program ends after a PGC board had to repeat accesses, it prints a line on
+stderr such as `PGC: 12 writes repeated, 3 reads rejected; spacing 2 port reads`. To
+find the fastest spacing for a PC, try a few `PGCWAIT` values and compare. If retries
+are many at every spacing, the bus timing is the cause: an 8 MHz ISA clock, wait
+states for 8-bit memory cycles, or turning off "fast" bus options in the BIOS setup
+may help. The board stretches every host cycle through I/O CH RDY, which some fast ISA
+bus settings handle poorly.
 
 ## Platform notes
 
@@ -264,7 +345,8 @@ drawing path cannot be fixed by changing the transform mode.
 A PGC reports numbered errors through its error FIFO, which the driver drains
 whenever it waits; a board whose error FIFO is full stops taking commands. The driver
 confirms a PGC frame with `FLAGRD 4` once after its fills and once after the OSD,
-since the board answers only after running every earlier command. Range (1),
+since the board answers only after running every earlier command; after the fills,
+the answer must be the fill color last set. Range (1),
 overflow (4) and area-fill (10) errors in a native frame retry it with host
 transforms, as for LibShell; other errors, errors in host-projected frames, and a
 board that takes no command or sends no answer for ten seconds stop the program; an
@@ -274,8 +356,14 @@ Cleanup restores the palette, its LUT selection, the plane mask read with `LSINQ
 (a shell without that index keeps its mask) and the error-reporting policy while
 communication still works, and sends no more board commands after communication is
 abandoned. On a PGC, cleanup restores the LUT saved at startup (`LUTINT 255`) and
-the screen shown then (`DISPLA`), waits up to two seconds for queued commands to run,
-and returns the board to ASCII commands (`CA`) with its earlier error-reporting flag.
+the screen shown then (`DISPLA`), and waits up to two seconds for the board to take
+them; an IBM PGC must also show the switch in its display flags at 30Ch–30Dh within a
+second, and is asked once more if not. It then returns the board to ASCII commands
+(`CA`) with its earlier error-reporting flag, and leaves the firmware a sixth of a
+second to finish the display switch before returning to DOS. If the board stopped
+answering while it showed graphics, the PC's text may be hidden behind them, so
+cleanup sets the cold restart flag: the board starts afresh on its text display,
+without switching the PC off, and the program says so on stderr.
 Ctrl-C and Ctrl-Break set a flag through INT 23h instead of ending the program inside
 DOS; the event loop then exits through the same cleanup as Escape, so board emulation
 is restored. From DOS 3.1, critical disk errors (INT 24h) fail the
@@ -293,11 +381,13 @@ more than a pixel when `S` switches modes, LibShell's projection differs from th
 formula above.
 
 The PGC path follows the IBM *Technical Reference*, the IBM ROM and the PG-640A
-manual, and is tested against simulated boards and a command recorder only. Hardware
-still needs to confirm the communication-area probe and the switch to hexadecimal
-commands, that the pause between polls is long enough on a fast machine, the Matrox
-identification and its `LUTX` and two-byte `PROJCT`, whether a PG-1280's `RESETF`
-viewport is its whole screen, the frame synchronization's speed, and the 3D
+manual, and its access methods follow PGCIMG, which works on a real IBM PGC in a 386
+and a PG-640A; testglobe itself is tested against simulated boards and a command
+recorder only. Hardware still needs to confirm the communication-area probe and the
+switch to hexadecimal commands, the spacing and checking on a fast machine and what
+they cost per frame, the IBM display flags and the cold restart after lost contact,
+the Matrox identification and its `LUTX` and two-byte `PROJCT`, whether a PG-1280's
+`RESETF` viewport is its whole screen, the frame synchronization's speed, and the 3D
 projection, which `S` should leave unchanged in size and position. Screens above
 640 × 480 are tested only in the recorder. The 4,096-word FIFO default still needs a
 LIB Shell board to confirm it; `set MTXFIFO=256` restores four-fill groups if it

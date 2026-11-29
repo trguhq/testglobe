@@ -9,23 +9,43 @@
  * enable flag at 308h. A FIFO is empty when its pointers are equal and
  * full when the write pointer is one less than the read pointer (modulo
  * 256). The host owns the command write pointer and the other two read
- * pointers. A board stops taking commands while its error FIFO is full,
- * so every wait here also drains that FIFO.
+ * pointers, and keeps its own copy of each. A board stops taking commands
+ * while its error FIFO is full, so every wait here also drains that FIFO.
  *
  * Commands are hex mode: an opcode byte, Ints as two bytes (low first) and
  * Reals as 16.16 with the integer word first. Offset 3F8h holds a board
  * type: the PG-640A manual lists Matrox's 0 (PG-1280 family), 1 (PG-640),
  * 2 (PG-640A) and 4 (SM-640), and the IBM PGC's ROM writes 3 there at
- * power-up. Matrox's firmware has FLAGRD flags beyond the PGC's 25.
+ * power-up, after its self-test results A5 5A 55 AA at 3FBh. Matrox's
+ * firmware has FLAGRD flags beyond the PGC's 25.
  *
  * The communication area is the board processor's own memory. For each
  * host access the board holds its 8088 off its bus (HOLD) and stretches
  * the host's cycle with I/O CH RDY until it may proceed (IBM Technical
  * Reference: system-bus interface and processor-card logic). A host that
- * polls back to back keeps the board's processor stopped; a fast CPU does
- * little else between accesses and can starve the very command it waits
- * for. Every wait therefore pauses between polls for a time set by I/O
- * bus cycles, not CPU speed.
+ * polls back to back keeps the board's processor stopped, so every wait
+ * pauses between polls for a time set by I/O bus cycles, not CPU speed.
+ *
+ * After each access the board takes a few hundred nanoseconds to give the
+ * bus back to its 8088, and its host logic judges an access only by the
+ * 8088's hold acknowledge. An access arriving within that time can end
+ * without reaching the board's RAM: the write is lost, or the read returns
+ * what is left on the PC's data bus (FFh, or the last port value read). An
+ * XT never makes accesses that close together; a 386 does, and on one 386
+ * with an IBM PGC some accesses failed at any spacing. These findings, and
+ * the checks below, follow PGCIMG (github.com/trguhq/pgcimg), which was
+ * tried on that 386 with an IBM PGC, a PG-640A and a PG-641:
+ *   - port 61h is read before every access (PGCWAIT, or 2 reads, raised
+ *     while one access keeps failing and lowered again later);
+ *   - every byte written must read back, twice until 2,048 writes in a row
+ *     have stuck at once and then once ("light" checking), and a byte whose
+ *     value a failed read could return is checked again before the board is
+ *     told about it;
+ *   - every byte read must read the same three times; the board's pointers
+ *     must agree with themselves, a pause apart for doubtful values, and
+ *     may only move as the board can move them.
+ * Every byte testglobe sends is interpreted by the board, so unlike
+ * PGCIMG's picture bytes none is ever sent unchecked.
  */
 #include "testglob.h"
 #if defined(DRV_MTX)
@@ -44,54 +64,96 @@
 #define PGC_COLD_RESTART 0x306U
 #define PGC_WARM_RESTART 0x307U
 #define PGC_ERROR_ENABLE 0x308U
+/* IBM PGC: the display shown (1 emulator, 0 graphics), and the firmware's
+ * own note of it once the switch is complete. */
+#define PGC_DISPLAY 0x30CU
+#define PGC_DISPLAY_DONE 0x30DU
 #define PGC_BOARD 0x3F8U
+#define PGC_SELF_TEST 0x3FBU
 #define PGC_BOARD_IBM 3U
 
 /* Deadlines in forward clock ticks: a reply or free FIFO space, and the
  * shorter wait when probing for a board or identifying it. */
 #define PGC_WAIT_TICKS (10UL * (unsigned long)CLOCKS_PER_SEC)
 #define PGC_PROBE_TICKS (2UL * (unsigned long)CLOCKS_PER_SEC)
+#define PGC_SECOND_TICKS ((unsigned long)CLOCKS_PER_SEC)
 /* A cold restart (a previous program's, or power-up on a fast machine)
  * runs the board's self-tests before it clears the flag. */
 #define PGC_RESET_TICKS (15UL * (unsigned long)CLOCKS_PER_SEC)
-/* Port reads between polls: ISA I/O cycles of about a microsecond each, so
- * the board's 8088 has the bus for all but a few percent of a wait. */
+/* The firmware finishes a display switch over the next frames. */
+#define PGC_SWITCH_TICKS ((unsigned long)CLOCKS_PER_SEC / 6UL)
+/* Port reads in a pause between polls: ISA I/O cycles of a microsecond or
+ * more each, so the board's 8088 has the bus for all but a few percent of
+ * a wait. */
 #define PGC_PAUSE_READS 64U
+/* Port reads before each access: the starting value, and the most it is
+ * raised to while accesses keep failing. */
+#define PGC_GAP_START 2U
+#define PGC_GAP_MAX 16U
+/* Writes in a row that stuck at once before checking lightly, tries for
+ * one byte, and command FIFO bytes to wait for once it is full. */
+#define PGC_LIGHT_AFTER 2048U
+#define PGC_TRIES 64U
+#define PGC_FREE_MINIMUM 16U
+/* Replies due: any number while probing, when older ones may still come. */
+#define PGC_ANY 0xFFFFU
 
 #ifdef MTX_PGC_TEST
 extern unsigned char mtx_pgc_test_read(unsigned int offset);
 extern void mtx_pgc_test_write(unsigned int offset, unsigned char value);
+extern unsigned char mtx_pgc_test_port(void);
 extern clock_t mtx_pgc_test_clock(void);
 extern void mtx_pgc_test_select(unsigned int segment);
-extern void mtx_pgc_test_pause(void);
 #define PGC_READ(offset) mtx_pgc_test_read(offset)
 #define PGC_WRITE(offset, value) mtx_pgc_test_write((offset), (unsigned char)(value))
+#define PGC_PORT() mtx_pgc_test_port()
 #define PGC_CLOCK() mtx_pgc_test_clock()
-#define PGC_PAUSE() mtx_pgc_test_pause()
 #else
 #include <conio.h>
 static volatile unsigned char _far *pgc_area;
 #define PGC_READ(offset) (pgc_area[offset])
 #define PGC_WRITE(offset, value) (pgc_area[offset] = (unsigned char)(value))
-#define PGC_CLOCK() clock()
-#define PGC_PAUSE() pgc_pause()
 /* System control port B (61h): reading it changes nothing. */
-static void pgc_pause(void)
-{
-    unsigned int i;
-    for (i = 0; i < PGC_PAUSE_READS; ++i) (void)inp(0x61);
-}
+#define PGC_PORT() ((unsigned char)inp(0x61))
+#define PGC_CLOCK() clock()
 #endif
 
 static const unsigned int pgc_segments[] = { 0xC600U, 0xC640U };
 static unsigned int pgc_seg = 0xC600U;
-static int pgc_found, pgc_is_matrox, pgc_stopped;
+static int pgc_found, pgc_is_matrox, pgc_stopped, pgc_showing, pgc_restarted;
 static unsigned int pgc_board_type;
 static unsigned int pgc_errors;
 static unsigned char pgc_saved_enable;
 static unsigned long pgc_limit = PGC_WAIT_TICKS;
-/* The host's copy of the command write pointer, and bytes known free. */
-static unsigned int pgc_write, pgc_room;
+
+/* Spacing: port reads before each access, where it started, the value for
+ * full checking while checking lightly, and whether PGCWAIT fixed it. */
+static unsigned int pgc_gap = PGC_GAP_START, pgc_gap_first = PGC_GAP_START;
+static unsigned int pgc_gap_full = PGC_GAP_START;
+static int pgc_gap_fixed;
+static unsigned char pgc_port_value;
+/* Writes so far, and when the spacing last rose or went back. */
+static unsigned long pgc_writes, pgc_gap_since, pgc_gap_after = 256UL;
+static int pgc_gap_back;
+static int pgc_light, pgc_after_failure;
+static unsigned int pgc_clean;
+static unsigned long pgc_retries, pgc_misreads;
+/* Whether the last careful read found a value it could believe. */
+static int pgc_got;
+
+/* The command FIFO: the host's write pointer, the one last given to the
+ * board, the board's read pointer as last believed, bytes known free, the
+ * bytes written (to check again before they are given to the board) and
+ * the polls in a row at which the board's read pointer looked doubtful. */
+static unsigned int pgc_write, pgc_sent, pgc_board_read, pgc_room, pgc_doubts;
+static unsigned char pgc_ring[256];
+static unsigned char pgc_recheck[32];
+static unsigned int pgc_rechecks;
+/* The error enable flag holds the 1 the probe wrote, which no failed read
+ * returns (see pgc_bus_works). */
+static int pgc_canary;
+/* The host's read pointers, and replies asked for and not read yet. */
+static unsigned int pgc_reply_read, pgc_error_read, pgc_due;
 
 typedef struct Pgc_wait
 {
@@ -100,17 +162,48 @@ typedef struct Pgc_wait
     int started;
 } Pgc_wait;
 
+/* A failed read returns FFh or the port value read just before it, so a
+ * byte with one of those values may not have come from the board. */
+#define PGC_DOUBTFUL(value) ((unsigned char)(value) == 0xFFU || \
+                             (unsigned char)(value) == pgc_port_value)
+
+static void pgc_space(void)
+{
+    unsigned int i;
+    for (i = 0; i < pgc_gap; ++i) pgc_port_value = PGC_PORT();
+}
+
+static unsigned char pgc_peek(unsigned int offset)
+{
+    pgc_space();
+    return PGC_READ(offset);
+}
+
+static void pgc_poke(unsigned int offset, unsigned char value)
+{
+    pgc_space();
+    PGC_WRITE(offset, value);
+}
+
+static void pgc_pause(void)
+{
+    unsigned int i;
+    for (i = 0; i < PGC_PAUSE_READS; ++i) pgc_port_value = PGC_PORT();
+}
+
 static void pgc_wait_begin(Pgc_wait *wait)
 {
     wait->elapsed = 0UL;
     wait->started = FALSE;
 }
 
-/* TRUE once limit ticks of forward clock time have passed; a clock step
- * backward neither ends the wait nor restarts it. */
+/* Pause, then TRUE once limit ticks of forward clock time have passed; a
+ * clock step backward neither ends the wait nor restarts it. */
 static int pgc_wait_over(Pgc_wait *wait, unsigned long limit)
 {
-    clock_t now = PGC_CLOCK();
+    clock_t now;
+    pgc_pause();
+    now = PGC_CLOCK();
     if (now == (clock_t)-1) return TRUE;
     if (wait->started && now > wait->previous)
     {
@@ -125,8 +218,25 @@ static int pgc_wait_over(Pgc_wait *wait, unsigned long limit)
 
 int pgc_matrox(void) { return pgc_is_matrox; }
 unsigned int pgc_board(void) { return pgc_board_type; }
+int pgc_ibm(void) { return pgc_board_type == PGC_BOARD_IBM && !pgc_is_matrox; }
 int pgc_failed(void) { return pgc_stopped; }
+int pgc_was_restarted(void) { return pgc_restarted; }
 unsigned int pgc_segment(void) { return pgc_seg; }
+
+void pgc_set_spacing(unsigned int reads)
+{
+    pgc_gap_fixed = reads != 0U;
+    pgc_gap = pgc_gap_first = pgc_gap_full = pgc_gap_fixed ? reads : PGC_GAP_START;
+}
+
+void pgc_statistics(unsigned long *retries, unsigned long *misreads,
+                    unsigned int *spacing, int *light)
+{
+    *retries = pgc_retries;
+    *misreads = pgc_misreads;
+    *spacing = pgc_light ? pgc_gap_full : pgc_gap;
+    *light = pgc_light;
+}
 
 unsigned int pgc_take_errors(void)
 {
@@ -135,48 +245,347 @@ unsigned int pgc_take_errors(void)
     return errors;
 }
 
-static void pgc_drain_errors(void)
+/* One access kept failing: more spacing, by a quarter, up to PGC_GAP_MAX.
+ * Single failures are normal on a fast PC at any spacing and are simply
+ * repeated; only twelve in a row, and every four more, raise it. */
+static void pgc_slower(void)
 {
-    unsigned int read, code, count;
-    read = PGC_READ(PGC_ERR_READ);
-    for (count = 0; count < 256U && read != PGC_READ(PGC_ERR_WRITE); ++count)
+    if (pgc_gap_fixed || pgc_gap >= PGC_GAP_MAX) return;
+    if (pgc_gap_back && pgc_gap_after < 0x100000UL) pgc_gap_after *= 2UL;
+    pgc_gap_back = FALSE;
+    pgc_gap_since = pgc_writes;
+    pgc_gap += pgc_gap / 4U + 1U;
+    if (pgc_gap > PGC_GAP_MAX) pgc_gap = PGC_GAP_MAX;
+}
+
+/* After pgc_gap_after writes with no rise, the spacing goes back to where
+ * it started; if accesses then fail again at once, the PC needs it, and
+ * the next return waits twice as long. */
+static void pgc_steadier(void)
+{
+    unsigned int *gap = pgc_light ? &pgc_gap_full : &pgc_gap;
+    if (pgc_gap_fixed || pgc_writes - pgc_gap_since < pgc_gap_after) return;
+    if (pgc_gap_back)
     {
-        code = PGC_READ(PGC_ERR + read);
-        pgc_errors |= code < 15U ? 1U << code : 0x8000U;
-        read = (read + 1U) & 255U;
-        PGC_WRITE(PGC_ERR_READ, read);
+        pgc_gap_back = FALSE;
+        pgc_gap_after = 256UL;
+    }
+    if (*gap > pgc_gap_first)
+    {
+        *gap = pgc_gap_first;
+        pgc_gap_since = pgc_writes;
+        pgc_gap_back = TRUE;
     }
 }
 
-static void pgc_publish(void)
+/* Light checking: one read-back, after one port read (so that a failed
+ * read returns the port value, not the byte just written). */
+static void pgc_checking(int light)
 {
-    if (pgc_found && !pgc_stopped) PGC_WRITE(PGC_OUT_WRITE, pgc_write);
+    if (light == pgc_light) return;
+    pgc_light = light;
+    pgc_clean = 0U;
+    if (pgc_gap_fixed) return;
+    if (light)
+    {
+        pgc_gap_full = pgc_gap;
+        pgc_gap = 1U;
+    }
+    else pgc_gap = pgc_gap_full;
 }
 
+/* The same value three reads in a row, since a failed read can return the
+ * same rubbish twice; pgc_got says whether it did. */
+static unsigned char pgc_get(unsigned int offset)
+{
+    unsigned char value = pgc_peek(offset), next;
+    unsigned int i, same = 1U;
+    for (i = 0; i < 16U && same < 3U; ++i)
+    {
+        next = pgc_peek(offset);
+        if (next == value) ++same;
+        else
+        {
+            value = next;
+            same = 1U;
+        }
+    }
+    pgc_got = same >= 3U;
+    return value;
+}
+
+/* While the board is busy, failed reads can come in a long burst, every
+ * one returning the same rubbish, so a doubtful value can read back as
+ * expected however often it is read. The error enable flag holds 1, which
+ * is neither FFh nor the port value: reading it as 1 shows that reads get
+ * through now. */
+static int pgc_bus_works(void)
+{
+    unsigned char value;
+    if (!pgc_canary) return TRUE;
+    value = pgc_get(PGC_ERROR_ENABLE);
+    return pgc_got && value == 1U;
+}
+
+/* Pause until reads get through, a few pauses at most. */
+static int pgc_await_bus(void)
+{
+    unsigned int i;
+    for (i = 0; i < 16U; ++i)
+    {
+        pgc_pause();
+        if (pgc_bus_works()) return TRUE;
+    }
+    return FALSE;
+}
+
+/* A byte the board writes (a pointer, reply or error code): pgc_get until
+ * it agrees with itself; a doubtful value only once it reads the same
+ * eight times, a pause apart and while reads get through. */
+static unsigned char pgc_ptr(unsigned int offset)
+{
+    unsigned char value = pgc_get(offset), next;
+    unsigned int i, same = pgc_got ? 1U : 0U;
+    for (i = 0; i < 32U && (same == 0U || (PGC_DOUBTFUL(value) && same < 8U)); ++i)
+    {
+        pgc_pause();
+        if (same != 0U && !pgc_bus_works()) continue;
+        next = pgc_get(offset);
+        if (!pgc_got) same = 0U;
+        else if (same != 0U && next == value) ++same;
+        else
+        {
+            value = next;
+            same = 1U;
+        }
+    }
+    pgc_got = same != 0U && (!PGC_DOUBTFUL(value) || same >= 8U);
+    return value;
+}
+
+/* A byte the board is not changing now: the same twice, a pause apart
+ * (eight times for a doubtful value). */
+static unsigned char pgc_steady(unsigned int offset)
+{
+    unsigned char value = pgc_ptr(offset), next;
+    unsigned int i, same = 1U;
+    for (i = 0; i < 32U && same < (PGC_DOUBTFUL(value) ? 8U : 2U); ++i)
+    {
+        pgc_pause();
+        next = pgc_ptr(offset);
+        if (next == value) ++same;
+        else
+        {
+            value = next;
+            same = 1U;
+        }
+    }
+    return value;
+}
+
+/* Write a byte until it reads back: 0 once it has, 1 if it should be
+ * checked again later (it needed retries or its value is doubtful; with
+ * now set, that check is made at once), -1 if it never stuck. */
+static int pgc_put(unsigned int offset, unsigned char value, int now)
+{
+    unsigned char back;
+    unsigned int i, pauses;
+    int failed = pgc_after_failure;
+    pgc_after_failure = FALSE;
+    ++pgc_writes;
+    for (i = 0; i < PGC_TRIES; ++i)
+    {
+        pgc_poke(offset, value);
+        back = pgc_peek(offset);
+        if (back == value && (pgc_light || pgc_peek(offset) == value))
+        {
+            if (i == 0U && !failed && !pgc_light && ++pgc_clean >= PGC_LIGHT_AFTER)
+                pgc_checking(TRUE);
+            if (i == 0U && !failed && !PGC_DOUBTFUL(value)) return 0;
+            if (!now) return 1;
+            if (pgc_await_bus() && pgc_get(offset) == value && pgc_got) return 0;
+        }
+        pgc_checking(FALSE);
+        pgc_clean = 0U;
+        ++pgc_retries;
+        if (i >= 11U && (i - 11U) % 4U == 0U) pgc_slower();
+        /* The board may be busy: leave it longer each time. */
+        for (pauses = i < 5U ? 0U : i - 4U < 16U ? i - 4U : 16U; pauses != 0U; --pauses)
+            pgc_pause();
+    }
+    return -1;
+}
+
+/* A byte the board only reads, checked at once. A board that never takes
+ * it has stopped answering. */
+static int pgc_set(unsigned int offset, unsigned char value)
+{
+    if (pgc_put(offset, value, TRUE) >= 0) return TRUE;
+    if (pgc_found) pgc_stopped = TRUE;
+    return FALSE;
+}
+
+/* The board's command read pointer only moves forward, and never past the
+ * write pointer it was given; another value is a failed read, and
+ * believing it would let new commands overwrite ones not run yet. With no
+ * value to believe, the board has made no progress, which is always safe.
+ * A doubtful value is believed only at the end of what was sent, once
+ * eight polls in a row agree. */
+static unsigned int pgc_command_read(void)
+{
+    unsigned int read, i;
+    for (i = 0; i < 32U; ++i)
+    {
+        read = pgc_ptr(PGC_OUT_READ);
+        if (!pgc_got) return pgc_board_read;
+        if (PGC_DOUBTFUL(read))
+        {
+            if (read != pgc_sent)
+            {
+                pgc_doubts = 0U;
+                return pgc_board_read;
+            }
+            if (++pgc_doubts < 8U) return pgc_board_read;
+        }
+        pgc_doubts = 0U;
+        if (((read - pgc_board_read) & 255U) <= ((pgc_sent - pgc_board_read) & 255U))
+            return pgc_board_read = read;
+        ++pgc_misreads;
+        pgc_checking(FALSE);
+        if (i >= 11U && (i - 11U) % 4U == 0U) pgc_slower();
+    }
+    return pgc_board_read;
+}
+
+/* One of the host's read pointers (at offset; the board's write pointer is
+ * just before it) must never pass the board's write pointer: to the board
+ * that is a full FIFO, and it waits for ever. More than 16 bytes waiting
+ * is not expected, so 1 to 16 ahead can only come from misreads; once a
+ * steady read agrees, step back. FALSE when the pointers were out of step
+ * or the board's could not be confirmed. */
+static int pgc_in_step(unsigned int *read, unsigned int write, unsigned int offset)
+{
+    unsigned int ahead = (*read - write) & 255U;
+    if (ahead == 0U || ahead > 16U) return TRUE;
+    if (pgc_steady(offset - 1U) != write) return FALSE;
+    ++pgc_misreads;
+    pgc_checking(FALSE);
+    *read = write;
+    (void)pgc_set(offset, (unsigned char)write);
+    return FALSE;
+}
+
+/* The board reports codes 1 to 11 in hex mode (PG-640A manual, table
+ * 3.9); anything else, or more than 16 codes at once that a steady read
+ * does not confirm, is a misread, and the rest waits for the next time. */
+static void pgc_drain_errors(void)
+{
+    unsigned int write, code, count;
+    write = pgc_ptr(PGC_ERR_WRITE);
+    if (!pgc_got || !pgc_in_step(&pgc_error_read, write, PGC_ERR_READ)) return;
+    if (((write - pgc_error_read) & 255U) > 16U && pgc_steady(PGC_ERR_WRITE) != write)
+    {
+        ++pgc_misreads;
+        return;
+    }
+    for (count = 0; count < 256U && pgc_error_read != write; ++count)
+    {
+        code = pgc_ptr(PGC_ERR + pgc_error_read);
+        if (!pgc_got || code == 0U || code > 11U)
+        {
+            ++pgc_misreads;
+            return;
+        }
+        pgc_errors |= 1U << code;
+        pgc_error_read = (pgc_error_read + 1U) & 255U;
+        if (!pgc_set(PGC_ERR_READ, (unsigned char)pgc_error_read)) return;
+    }
+}
+
+/* Give the board the bytes queued so far, once those that needed retries
+ * or have doubtful values have been checked again: a doubtful one only
+ * while reads get through. */
+static void pgc_send(void)
+{
+    unsigned int i;
+    int ready;
+    if (!pgc_found || pgc_stopped || pgc_sent == pgc_write) return;
+    for (i = pgc_sent; pgc_rechecks != 0U && i != pgc_write; i = (i + 1U) & 255U)
+    {
+        if ((pgc_recheck[i >> 3] & (1U << (i & 7U))) == 0U) continue;
+        --pgc_rechecks;
+        pgc_recheck[i >> 3] &= (unsigned char)~(1U << (i & 7U));
+        ready = !PGC_DOUBTFUL(pgc_ring[i]) || pgc_await_bus();
+        if (!ready || pgc_get(PGC_OUT + i) != pgc_ring[i] || !pgc_got)
+        {
+            ++pgc_retries;
+            if (!pgc_set(PGC_OUT + i, pgc_ring[i])) return;
+        }
+    }
+    if (!pgc_set(PGC_OUT_WRITE, (unsigned char)pgc_write)) return;
+    pgc_sent = pgc_write;
+}
+
+/* The end of a command: give it to the board. */
+static void pgc_publish(void)
+{
+    pgc_send();
+    pgc_steadier();
+}
+
+/* Queue one command byte. The read pointer is polled only when the FIFO
+ * looked full, and then until a useful amount is free, since every host
+ * access stops the board's processor. */
 static void pgc_byte(unsigned char value)
 {
     Pgc_wait wait;
+    unsigned int offset;
+    int result = 0;
     if (!pgc_found || pgc_stopped) return;
     if (pgc_room == 0U)
     {
-        pgc_publish();
+        pgc_send();
         pgc_wait_begin(&wait);
-        for (;;)
+        while ((pgc_room = (pgc_command_read() - pgc_write - 1U) & 255U) < PGC_FREE_MINIMUM)
         {
-            pgc_room = ((unsigned int)PGC_READ(PGC_OUT_READ) - pgc_write - 1U) & 255U;
-            if (pgc_room != 0U) break;
             pgc_drain_errors();
-            if (pgc_wait_over(&wait, pgc_limit))
+            if (pgc_stopped || pgc_wait_over(&wait, pgc_limit))
             {
                 pgc_stopped = TRUE;
                 return;
             }
-            PGC_PAUSE();
         }
     }
-    PGC_WRITE(PGC_OUT + pgc_write, value);
+    offset = PGC_OUT + pgc_write;
+    pgc_ring[pgc_write] = value;
+    /* The usual case while checking lightly: one write, one read-back. */
+    if (pgc_light && !PGC_DOUBTFUL(value))
+    {
+        pgc_poke(offset, value);
+        if (pgc_peek(offset) == value) ++pgc_writes;
+        else
+        {
+            ++pgc_retries;
+            pgc_checking(FALSE);
+            pgc_after_failure = TRUE;
+            result = pgc_put(offset, value, FALSE);
+        }
+    }
+    else result = pgc_put(offset, value, FALSE);
+    if (result < 0)
+    {
+        pgc_stopped = TRUE;
+        return;
+    }
+    if (result > 0)
+    {
+        pgc_recheck[pgc_write >> 3] |= (unsigned char)(1U << (pgc_write & 7U));
+        ++pgc_rechecks;
+    }
     pgc_write = (pgc_write + 1U) & 255U;
     --pgc_room;
+    /* Let the board start on long commands. */
+    if ((pgc_write & 63U) == 0U) pgc_send();
 }
 
 static void pgc_int(int value)
@@ -207,24 +616,50 @@ static void pgc_real(double value)
 }
 
 /* Wait for count read-back bytes. A failed wait ends communication only
- * when fail is set; probes and identification just report it. */
+ * when fail is set; probes and identification just report it. A board
+ * write pointer claiming more replies than were asked for is a misread,
+ * and is taken as no reply yet; the same claim eight times in a row means
+ * the host's read pointer is wrong, and the newest replies are the ones
+ * asked for. */
 static int pgc_read(unsigned char *reply, unsigned int count,
                     unsigned long limit, int fail)
 {
     Pgc_wait wait;
-    unsigned int read;
+    unsigned int write, last = 256U, same = 0U;
+    unsigned char value;
     if (!pgc_found || pgc_stopped) return FALSE;
+    if (pgc_due != PGC_ANY) pgc_due += count;
     pgc_publish();
     pgc_wait_begin(&wait);
-    while (count != 0U)
+    while (count != 0U && !pgc_stopped)
     {
-        read = PGC_READ(PGC_IN_READ);
-        if (read != PGC_READ(PGC_IN_WRITE))
+        write = pgc_ptr(PGC_IN_WRITE);
+        if (!pgc_got) write = pgc_reply_read;
+        if (pgc_due != PGC_ANY && ((write - pgc_reply_read) & 255U) > pgc_due)
         {
-            *reply++ = PGC_READ(PGC_IN + read);
-            PGC_WRITE(PGC_IN_READ, (read + 1U) & 255U);
-            --count;
-            continue;
+            if (pgc_in_step(&pgc_reply_read, write, PGC_IN_READ)) ++pgc_misreads;
+            same = write == last ? same + 1U : 0U;
+            last = write;
+            if (same >= 8U)
+            {
+                pgc_reply_read = (write - pgc_due) & 255U;
+                (void)pgc_set(PGC_IN_READ, (unsigned char)pgc_reply_read);
+                same = 0U;
+            }
+            write = pgc_reply_read;
+        }
+        if (write != pgc_reply_read)
+        {
+            value = pgc_ptr(PGC_IN + pgc_reply_read);
+            if (pgc_got)
+            {
+                *reply++ = value;
+                pgc_reply_read = (pgc_reply_read + 1U) & 255U;
+                if (!pgc_set(PGC_IN_READ, (unsigned char)pgc_reply_read)) break;
+                if (pgc_due != PGC_ANY && pgc_due != 0U) --pgc_due;
+                --count;
+                continue;
+            }
         }
         pgc_drain_errors();
         if (pgc_wait_over(&wait, limit))
@@ -232,8 +667,8 @@ static int pgc_read(unsigned char *reply, unsigned int count,
             if (fail) pgc_stopped = TRUE;
             return FALSE;
         }
-        PGC_PAUSE();
     }
+    if (pgc_stopped) return FALSE;
     /* Commands run in order: errors from those before the request are
      * already in the error FIFO once its reply is. */
     pgc_drain_errors();
@@ -265,28 +700,106 @@ static int pgc_flag_clears(unsigned int offset, unsigned long limit)
 {
     Pgc_wait wait;
     pgc_wait_begin(&wait);
-    while (PGC_READ(offset) != 0U)
+    for (;;)
     {
+        if (pgc_get(offset) == 0U && pgc_got) return TRUE;
         if (pgc_wait_over(&wait, limit)) return FALSE;
-        PGC_PAUSE();
     }
-    return TRUE;
 }
 
-/* Shared memory must keep the error enable flag's 0 and 1, and the board
- * must answer FLAGRD 4 after "CX ", which selects hex mode from either
- * mode. Otherwise the flags are restored and nothing else is touched but
- * the five bytes sent and the pointers.
- *   A cold restart in progress (flag 1) is waited out first. A warm
- * restart then stops a command list or DMA left by another program and
- * resets the FIFO pointers; on a PG-640A it also ends Self-test B, whose
- * last test exercises the FIFOs until the host writes this flag, so a
- * board with its self-test switch on answers nothing until then. The
- * board clears the flag when done; a board that leaves it set gets its
- * old value back and is probed as before. */
+/* Error reports on, and the flag's 1 known for pgc_bus_works(). */
+static void pgc_enable_errors(void)
+{
+    unsigned char value;
+    pgc_canary = FALSE;
+    (void)pgc_put(PGC_ERROR_ENABLE, 1U, TRUE);
+    value = pgc_get(PGC_ERROR_ENABLE);
+    pgc_canary = pgc_got && value == 1U;
+}
+
+/* Set a restart flag and wait for the board to clear it, which it does at
+ * a vertical interrupt; put the old value back if it does not. A restart
+ * may also clear the communication area, so error reports are enabled
+ * again after one. */
+static int pgc_restart(unsigned int offset, unsigned long limit)
+{
+    unsigned char old = pgc_get(offset);
+    int done;
+    (void)pgc_set(offset, 1U);
+    done = pgc_flag_clears(offset, limit);
+    if (!done) (void)pgc_set(offset, old);
+    else pgc_enable_errors();
+    return done;
+}
+
+/* Discard replies and errors left by an earlier program: a board whose
+ * read-back FIFO is full waits, mid-command, for the host to read. */
+static void pgc_discard(void)
+{
+    pgc_reply_read = pgc_steady(PGC_IN_WRITE);
+    (void)pgc_set(PGC_IN_READ, (unsigned char)pgc_reply_read);
+    pgc_due = 0U;
+    pgc_error_read = pgc_steady(PGC_ERR_WRITE);
+    (void)pgc_set(PGC_ERR_READ, (unsigned char)pgc_error_read);
+}
+
+/* Start where the board is, once it has run what it was given, which also
+ * shows that its pointers were read right. "CX " selects hex mode from
+ * either mode. Then COLOR 5Ah and FLAGRD 4 must read back 5Ah: only then is
+ * the board running these commands, not answering older ones (whose
+ * replies are skipped), and the next reply must answer COLOR A5h. */
+static int pgc_hello(unsigned long limit)
+{
+    Pgc_wait wait;
+    unsigned int write, read, n;
+    unsigned char value;
+    pgc_stopped = FALSE;
+    pgc_wait_begin(&wait);
+    do
+    {
+        write = pgc_steady(PGC_OUT_WRITE);
+        read = pgc_steady(PGC_OUT_READ);
+    } while (write != read && !pgc_wait_over(&wait, PGC_SECOND_TICKS));
+    pgc_write = pgc_sent = write;
+    pgc_board_read = read;
+    pgc_room = 0U;
+    pgc_doubts = 0U;
+    for (n = 0; n < sizeof(pgc_recheck); ++n) pgc_recheck[n] = 0U;
+    pgc_rechecks = 0U;
+    pgc_due = PGC_ANY;
+    pgc_byte('C'); pgc_byte('X'); pgc_byte(' ');
+    pgc_byte(0x06U); pgc_byte(0x5AU);
+    pgc_byte(0x51U); pgc_byte(4U);
+    for (n = 0; n < 1024U; ++n)
+    {
+        if (!pgc_read(&value, 1U, limit, FALSE)) return FALSE;
+        if (value != 0x5AU) continue;
+        /* Old replies could hold 5Ah by chance. */
+        pgc_byte(0x06U); pgc_byte(0xA5U);
+        pgc_byte(0x51U); pgc_byte(4U);
+        if (!pgc_read(&value, 1U, limit, FALSE) || value != 0xA5U) return FALSE;
+        pgc_due = 0U;
+        return TRUE;
+    }
+    return FALSE;
+}
+
+/* Shared memory must keep the error enable flag's 0 and 1, which the
+ * board itself only reads; then the board must answer (pgc_hello).
+ *   A cold restart in progress (flag 1) is waited out first. A board that
+ * answers is not restarted: the firmware acts on a restart flag at its
+ * next vertical interrupt, and a restart landing among the commands that
+ * follow would garble them. One that does not answer gets a warm restart,
+ * which stops a command list or DMA left by another program and resets
+ * the FIFO pointers; on a PG-640A it also ends Self-test B, whose last test
+ * exercises the FIFOs until the host writes this flag. The board clears
+ * the flag when done; one that leaves it set gets its old value back.
+ * Still no answer: a cold restart starts the board afresh, as at
+ * power-up, which also frees one stuck in the middle of a command. A
+ * board that fails is left with its error enable flag restored. */
 static int pgc_try(unsigned int segment)
 {
-    unsigned char saved, warm, reply;
+    unsigned char saved, first, second;
     int restarted;
     pgc_seg = segment;
 #ifdef MTX_PGC_TEST
@@ -294,67 +807,136 @@ static int pgc_try(unsigned int segment)
 #else
     pgc_area = (volatile unsigned char _far *)((unsigned long)segment << 16);
 #endif
-    saved = PGC_READ(PGC_ERROR_ENABLE);
-    PGC_WRITE(PGC_ERROR_ENABLE, 0U);
-    if (PGC_READ(PGC_ERROR_ENABLE) != 0U) goto absent;
-    PGC_WRITE(PGC_ERROR_ENABLE, 1U);
-    if (PGC_READ(PGC_ERROR_ENABLE) != 1U) goto absent;
-    if (PGC_READ(PGC_COLD_RESTART) == 1U &&
-        !pgc_flag_clears(PGC_COLD_RESTART, PGC_RESET_TICKS)) goto absent;
-    warm = PGC_READ(PGC_WARM_RESTART);
-    PGC_WRITE(PGC_WARM_RESTART, 1U);
-    restarted = pgc_flag_clears(PGC_WARM_RESTART, PGC_PROBE_TICKS);
-    if (!restarted) PGC_WRITE(PGC_WARM_RESTART, warm);
-    /* Stale replies and errors from an earlier program are discarded. */
-    PGC_WRITE(PGC_IN_READ, PGC_READ(PGC_IN_WRITE));
-    PGC_WRITE(PGC_ERR_READ, PGC_READ(PGC_ERR_WRITE));
-    pgc_found = TRUE;
-    pgc_stopped = FALSE;
-    pgc_errors = 0U;
-    pgc_write = PGC_READ(PGC_OUT_WRITE);
-    pgc_room = 0U;
-    pgc_limit = PGC_PROBE_TICKS;
-    pgc_byte('C'); pgc_byte('X'); pgc_byte(' ');
-    pgc_byte(0x51U); pgc_byte(4U);
-    /* A board that acknowledged the warm restart is there; allow it the
-     * full reply deadline. */
-    if (pgc_read(&reply, 1U, restarted ? PGC_WAIT_TICKS : PGC_PROBE_TICKS, FALSE))
+    pgc_found = pgc_stopped = pgc_canary = FALSE;
+    pgc_checking(FALSE);
+    pgc_clean = 0U;
+    pgc_retries = pgc_misreads = 0UL;
+    pgc_gap = pgc_gap_full = pgc_gap_first;
+    pgc_gap_back = FALSE;
+    pgc_gap_after = 256UL;
+    pgc_gap_since = pgc_writes;
+    /* How much spacing this PC needs is not known yet, so the first read
+     * has the most. */
+    if (!pgc_gap_fixed) pgc_gap = PGC_GAP_MAX;
+    saved = pgc_get(PGC_ERROR_ENABLE);
+    pgc_gap = pgc_gap_first;
+    (void)pgc_put(PGC_ERROR_ENABLE, 0U, TRUE);
+    first = pgc_get(PGC_ERROR_ENABLE);
+    (void)pgc_put(PGC_ERROR_ENABLE, 1U, TRUE);
+    second = pgc_get(PGC_ERROR_ENABLE);
+    if (first == 0U && second == 1U)
     {
-        pgc_saved_enable = saved;
-        return TRUE;
+        pgc_found = pgc_canary = TRUE;
+        pgc_errors = 0U;
+        pgc_limit = PGC_PROBE_TICKS;
+        pgc_discard();
+        if (pgc_get(PGC_COLD_RESTART) != 1U ||
+            pgc_flag_clears(PGC_COLD_RESTART, PGC_RESET_TICKS))
+        {
+            if (pgc_hello(PGC_PROBE_TICKS)) goto found;
+            restarted = pgc_restart(PGC_WARM_RESTART, PGC_PROBE_TICKS);
+            pgc_discard();
+            if (pgc_hello(restarted ? PGC_WAIT_TICKS : PGC_PROBE_TICKS)) goto found;
+            if (pgc_restart(PGC_COLD_RESTART, PGC_WAIT_TICKS))
+            {
+                pgc_discard();
+                if (pgc_hello(PGC_WAIT_TICKS)) goto found;
+            }
+        }
     }
-    pgc_found = FALSE;
-    pgc_stopped = FALSE;
-absent:
-    PGC_WRITE(PGC_ERROR_ENABLE, saved);
+    pgc_found = pgc_stopped = pgc_canary = FALSE;
+    (void)pgc_put(PGC_ERROR_ENABLE, saved, TRUE);
     return FALSE;
+found:
+    pgc_saved_enable = saved;
+    return TRUE;
 }
 
 int pgc_open(void)
 {
     unsigned char replies[2];
     unsigned int i;
-    pgc_is_matrox = FALSE;
+    pgc_is_matrox = pgc_showing = pgc_restarted = FALSE;
     for (i = 0; i < sizeof(pgc_segments) / sizeof(pgc_segments[0]); ++i)
         if (pgc_try(pgc_segments[i])) break;
     if (!pgc_found) return FALSE;
-    /* Both manuals' FLAGRD takes one byte. Matrox's firmware answers flag
-     * 30 (text window); the IBM PGC's, which marks itself with 3, has no
-     * such flag, and any board without it answers only the second
-     * request. */
-    pgc_board_type = PGC_READ(PGC_BOARD);
+    /* IBM's self-test results mark an IBM PGC whatever its type byte reads,
+     * so a misread type cannot send it Matrox's command forms. Both
+     * manuals' FLAGRD takes one byte. Matrox's firmware answers flag 30
+     * (text window); any board without it answers only the request that
+     * follows. */
+    pgc_board_type = pgc_steady(PGC_BOARD);
+    if (pgc_steady(PGC_SELF_TEST) == 0xA5U && pgc_steady(PGC_SELF_TEST + 1U) == 0x5AU &&
+        pgc_steady(PGC_SELF_TEST + 2U) == 0x55U && pgc_steady(PGC_SELF_TEST + 3U) == 0xAAU)
+        pgc_board_type = PGC_BOARD_IBM;
     if (pgc_board_type != PGC_BOARD_IBM)
     {
         pgc_byte(0x51U); pgc_byte(30U);
         pgc_byte(0x51U); pgc_byte(4U);
         if (pgc_read(replies, 2U, PGC_PROBE_TICKS, FALSE)) pgc_is_matrox = TRUE;
-        else PGC_WRITE(PGC_IN_READ, PGC_READ(PGC_IN_WRITE));
+        else if (!pgc_stopped) pgc_discard();
     }
     pgc_limit = PGC_WAIT_TICKS;
     (void)pgc_take_errors();
-    return TRUE;
+    if (!pgc_stopped) return TRUE;
+    pgc_close();
+    return FALSE;
 }
 
+/* Wait for the board to take every command given to it. */
+static int pgc_drained(void)
+{
+    Pgc_wait wait;
+    pgc_send();
+    pgc_wait_begin(&wait);
+    while (!pgc_stopped && pgc_command_read() != pgc_sent)
+    {
+        pgc_drain_errors();
+        if (pgc_wait_over(&wait, PGC_PROBE_TICKS)) pgc_stopped = TRUE;
+    }
+    return !pgc_stopped;
+}
+
+/* An IBM PGC's display flags show a completed switch to display. */
+static int pgc_shows(unsigned char display)
+{
+    Pgc_wait wait;
+    unsigned char shown, done;
+    pgc_wait_begin(&wait);
+    for (;;)
+    {
+        shown = pgc_ptr(PGC_DISPLAY);
+        if (pgc_got && shown == display)
+        {
+            done = pgc_ptr(PGC_DISPLAY_DONE);
+            if (pgc_got && done == display) return TRUE;
+        }
+        if (pgc_wait_over(&wait, PGC_SECOND_TICKS)) return FALSE;
+    }
+}
+
+int pgc_show(unsigned char display)
+{
+    unsigned int i;
+    for (i = 0; i < 2U && !pgc_stopped; ++i)
+    {
+        pgc_displa(display);
+        if (!pgc_drained()) return FALSE;
+        if (!pgc_ibm() || pgc_shows(display))
+        {
+            pgc_showing = display == 0U;
+            return TRUE;
+        }
+    }
+    /* Still not switched: treated as lost contact, so that pgc_close()
+     * restarts the board onto its text display. */
+    pgc_stopped = TRUE;
+    return FALSE;
+}
+
+/* ASCII mode and the error enable flag again. If contact was lost while
+ * the board showed graphics, the PC's text may be hidden: a cold restart
+ * makes the board start afresh on its emulator display. */
 void pgc_close(void)
 {
     Pgc_wait wait;
@@ -362,22 +944,31 @@ void pgc_close(void)
     if (!pgc_stopped)
     {
         pgc_byte('C'); pgc_byte('A'); pgc_byte(' ');
-        pgc_publish();
-        /* Let the board take the queued commands before reports change. */
-        pgc_wait_begin(&wait);
-        while (PGC_READ(PGC_OUT_READ) != pgc_write &&
-               !pgc_wait_over(&wait, PGC_PROBE_TICKS))
+        if (pgc_drained())
         {
-            pgc_drain_errors();
-            PGC_PAUSE();
+            pgc_wait_begin(&wait);
+            while (!pgc_wait_over(&wait, PGC_SWITCH_TICKS))
+                ;
         }
     }
-    PGC_WRITE(PGC_ERROR_ENABLE, pgc_saved_enable);
+    pgc_canary = FALSE;
+    if (pgc_stopped && pgc_showing)
+    {
+        (void)pgc_put(PGC_COLD_RESTART, 1U, TRUE);
+        pgc_restarted = pgc_flag_clears(PGC_COLD_RESTART, PGC_WAIT_TICKS);
+    }
+    (void)pgc_put(PGC_ERROR_ENABLE, pgc_saved_enable, TRUE);
     pgc_found = FALSE;
 }
 
 void pgc_resetf(void) { pgc_byte(0x04U); pgc_publish(); }
-void pgc_displa(unsigned char flag) { pgc_byte(0xD0U); pgc_byte(flag); pgc_publish(); }
+void pgc_displa(unsigned char flag)
+{
+    pgc_byte(0xD0U); pgc_byte(flag); pgc_publish();
+    /* Graphics may be on show from now until pgc_show() confirms a switch
+     * back. */
+    if (flag == 0U) pgc_showing = TRUE;
+}
 void pgc_clears(unsigned char color) { pgc_byte(0x0FU); pgc_byte(color); pgc_publish(); }
 void pgc_color(unsigned char color) { pgc_byte(0x06U); pgc_byte(color); pgc_publish(); }
 void pgc_prmfil(unsigned char flag) { pgc_byte(0xE9U); pgc_byte(flag); pgc_publish(); }
