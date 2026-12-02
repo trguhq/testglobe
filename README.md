@@ -10,7 +10,8 @@ more memory and rendering time.
 
 OpenGL is the original backend. The other backends and later changes include
 AI-generated code. They have host regression coverage, but native validation on
-their target systems is still pending; see [Testing](#testing).
+their target systems is still pending; see [Testing](#testing). Some of the backends
+in this version have been tested on simulators or tested on real hardware, some have not.
 
 ![OpenGL rendering of the Earth](testglobe.png)
 
