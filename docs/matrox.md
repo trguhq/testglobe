@@ -517,14 +517,38 @@ found on real boards about bus timing is under
 
 Matrox's PG-Series Windows 3.1 display drivers (No. 1434-100, rev 1.00, January 1993:
 `PGX1_8P.DRV` for 8-bit boards, `PGX1_4P.DRV` for 4-bit ones) are built on Microsoft's
-Video Seven sample driver.
+Video Seven sample driver. PGCIMG's notes describe the 8-bit driver; testglobe's own
+disassembly of both, tracing every word they hand to the command FIFO, adds the
+commands below to the shorter list in those notes and corrects how they read the FIFO
+count.
 
-- **No hidden commands.** Every LIB Shell opcode the driver sends is in the
-  *Command Reference*. Bit maps kept on the board use `LSCBM`, `LSSBM`, `LSFBM`,
-  `LSCPBMMS` and `LSRBM`; screen copies use `KRHWCPSS`; colors and raster operations
-  use `KRHWSFCOL`, `KRHWSBCOL`, `KRHWSTDEF` and `KRHWSBOP`; the cursor uses `KRGCEN`,
-  `KRGCDI` and `KRGCFR`. `KRIOSSMODE` only sets how raster data is byte- and
-  bit-swapped.
+- **Commands.** Both drivers send the same 42 LIB Shell commands, every one of them
+  in the *Command Reference* and marked "Windows" under
+  [LIB Shell commands](#lib-shell-commands):
+  - drawing state: `KRHWSFCOL`, `KRHWSBCOL`, `KRHWSTDEF`, `KRHWSBOP`, `KRHWSCLIPR`,
+    `KRHWSILS` (line style), `SCOLSW` (line width), `SCOLSMODE`, `KRHWSCLR` and
+    `KRIOSSMODE` (byte and bit swapping of raster data);
+  - lines and areas: `SCOLMVTO`, `SCOLLNTO`, `SCOLPLINE`, `SCARRECT` and `KRHWRCLR`,
+    with area patterns from `LSDAPAT`, `LSSAFAPAT` and `LSSWLAPAT` (Windows brushes);
+  - images and copies: `LSWRRST`, `KRHWCPSS`, the bit-map commands `LSCBM`, `LSSBM`,
+    `LSFBM`, `LSCPBMMS` and `LSRBM`, and `LSCPBMZM`, a zoomed copy, for stretching;
+  - text: `LSDFONT`, `LSSFONT`, and `SCTXSTRING` once for each character;
+  - the cursor: `LSDGC`, `LSSGC`, `KRGCSDA`, `KRGCEN`, `KRGCDI` and `KRGCFR`;
+  - colors: `LSLUTMD`;
+  - the shell: `LSINQSYS`; `LSINQ` 79, 80, 81 and 83 (the current area pattern, bit
+    map, font and wide-line pattern, which the driver then sets to −1); `LSINQMEM`;
+    `LSEMULEN`; `LSNOOP`; and `KRHWSDIRECT` for the frame-buffer window below.
+- **How commands are sent.** One routine writes a single word once the FIFO is not
+  full; others write a word, or a block of up to 64 words with `REP MOVSW`, against
+  their own count of free words. Most commands are templates in the driver's data
+  segment: the code fills in their parameters and sends the block. Text is built in a
+  buffer, one `SCTXSTRING` of x, y, 1 and the character for each character. The
+  cursor's definition is a stored list of 154 words: `KRGCDI`, `KRGCSDA` with its 11
+  attribute words, `KRIOSSMODE 3`, `LSDGC` defining cursor 1 as a 32 × 32 shape of two
+  planes (filled in at run time), `LSSGC 1` and `KRGCEN`.
+- **The cursor moves without a command.** The driver waits for bit 7 of the word at
+  3A4h to clear, then writes the cursor's x to 3A8h and its y to 3AAh (see the table
+  below).
 - **The window.** The driver maps 12 KB from the board's segment. It finds the board
   by trying C600h, then every 1 KB up to D000h, checking that the host interface's
   address register steps after a read, and its README tells users to keep memory
@@ -532,8 +556,9 @@ Video Seven sample driver.
 - **The command FIFO** is mapped over 64 words, 320h–39Fh. The driver writes up to 64
   words at a time with `REP MOVSW` (Matrox's DOS library writes 56) and keeps its own
   count of free words. Only when that runs out does it read the FIFO count, through
-  the host interface at processor address 0018_0000h, until two reads agree. For bulk
-  transfers it takes 1000h words minus that count as the free space.
+  the host interface at processor address 0018_0000h, three times, keeping the last,
+  as Matrox's DOS library does. For bulk transfers it takes 1000h words minus that
+  count as the free space.
 - **Color pictures go straight into the frame buffer**, not through the FIFO. The
   *Command Reference* describes this window under `KRHWSDIRECT` but leaves its
   registers to a board manual. The driver sends `KRHWSDIRECT 10h` (8 bits a pixel,
@@ -541,16 +566,21 @@ Video Seven sample driver.
   disabled or frozen. For each row y it writes y × 8 to PAGE, since a row is 2,048
   bytes on these boards, and writes the row's pixels at 1000h + x.
 
-  | Offset | What it is |
-  | --- | --- |
-  | 1000h–1FFFh | the 4 KB video memory window |
-  | 3ACh (word) | PAGE: where the window starts in the frame buffer, in 256-byte units |
-  | 3AEh (byte) | MODE: bit 6 clear enables the window |
+The drivers use these parts of the board's window beyond the LIB Shell's registers
+(see [Host interface](#host-interface)):
 
-testglobe takes the FIFO size and sends words back to back. It reads FIFO counts three
-times and keeps the last, as Matrox's DOS library does, rather than until two agree.
-It does not use the frame-buffer window, which helps only to write pixels; the globe
-is filled by the board.
+| Offset | What it is |
+| --- | --- |
+| 3A4h (word) | bit 7 set while the board takes a new cursor position |
+| 3A8h, 3AAh (words) | the cursor's x and y |
+| 3ACh (word) | PAGE: where the video memory window starts in the frame buffer, in 256-byte units |
+| 3AEh (byte) | MODE: bit 6 clear enables the video memory window |
+| 1000h–1FFFh | the 4 KB video memory window |
+
+testglobe takes the FIFO size and sends words back to back, and reads FIFO counts
+three times and keeps the last, as both Matrox programs do. It does not use the
+frame-buffer window, which helps only to write pixels; the globe is filled by the
+board.
 
 ### AutoCAD Release 10
 
@@ -751,8 +781,9 @@ The PG-640A's changes to IBM's commands give the difference instead of the purpo
 - **Used by.** "AutoCAD PGC" is AutoCAD Release 10's `DSPGC.DRV` (IBM PGC, HP 82960,
   Matrox PG-640); "AutoCAD VMI" is its `DS1024.DRV` for the VMI Image Manager 1024,
   which sends 2-byte numbers where IBM's commands take 4 (see
-  [AutoCAD Release 10](#autocad-release-10)); "Windows" is Matrox's Windows 3.1 driver
-  for the PG Series 1 boards (see [Matrox's Windows 3.1 drivers](#matroxs-windows-31-drivers));
+  [AutoCAD Release 10](#autocad-release-10)); "Windows" is Matrox's Windows 3.1
+  drivers for the PG Series 1 boards, whose 8-bit and 4-bit versions send the same
+  commands (see [Matrox's Windows 3.1 drivers](#matroxs-windows-31-drivers));
   "testglobe" is this driver. "–" means none of them.
 
 ### IBM PGC commands
@@ -1009,13 +1040,13 @@ The kernel's direct drawing state (colors, raster operations, masks, line styles
 | 001B | `KRHWSBOP` | bool_operator (1 word) | set the boolean drawing operator | testglobe, Windows |
 | 001C | `KRHWSMSK` | mask (1 word) | set the plane mask | testglobe |
 | 001D | `KRHWSSMSK` | mask (1 word) | set the pixel-seek mask | – |
-| 001E | `KRHWSCLIPR` | left, top, right, bottom (1 word each) | set the clipping rectangle | – |
-| 001F | `LSWRRST` | left, top, right, bottom (1 word each), then the pixels (2 a word at 8 bits a pixel, 4 at 4 bits) | write a raster image into a screen rectangle | – |
+| 001E | `KRHWSCLIPR` | left, top, right, bottom (1 word each) | set the clipping rectangle | Windows |
+| 001F | `LSWRRST` | left, top, right, bottom (1 word each), then the pixels (2 a word at 8 bits a pixel, 4 at 4 bits) | write a raster image into a screen rectangle | Windows |
 | 0020 | `LSRDRST` | left, top, right, bottom (1 word each); reply: the pixels (2 a word at 8 bits a pixel, 4 at 4 bits) | read a screen rectangle back as a raster image | – |
 | 0021 | `KRHWFCLR` | color_index (1 word) | clear the whole frame buffer to a color | – |
-| 0022 | `KRHWSCLR` | color_index (1 word) | clear the visible screen to a color | – |
+| 0022 | `KRHWSCLR` | color_index (1 word) | clear the visible screen to a color | Windows |
 | 0023 | `KRHWCCLR` | color_index (1 word) | clear the clipping rectangle to a color | testglobe |
-| 0024 | `KRHWRCLR` | left, top, right, bottom, color_index (1 word each) | clear a screen rectangle to a color | – |
+| 0024 | `KRHWRCLR` | left, top, right, bottom, color_index (1 word each) | clear a screen rectangle to a color | Windows |
 | 0027 | `KRHWCPSS` | spx, spy, dpx, dpy, sizex, sizey (1 word each) | copy a screen rectangle to another screen position | Windows |
 | 0028 | `KRHWGPIX` | x, y (1 word each); reply: pixel value (1 word) | read one pixel | – |
 | 0029 | `KRHWSPIX` | x, y, color_index (1 word each) | set one pixel to a color | – |
@@ -1029,7 +1060,7 @@ The kernel's direct drawing state (colors, raster operations, masks, line styles
 | 0031 | `KRHWCPYMSS` | spx, spy, dpx, dpy, sizex, sizey (1 word each) | copy a screen rectangle mirrored about the y axis | – |
 | 0036 | `LSRLWRRST` | left, top, right, bottom (1 word each), then run-length words (color index in low byte, run length in high byte) | write a run-length-encoded image into a screen rectangle | – |
 | 0037 | `LSRLRDRST` | left, top, right, bottom (1 word each); reply: count (2 words, long), then count run-length words | read a screen rectangle as a run-length-encoded image | – |
-| 0038 | `KRHWSILS` | new_style (2 words, long) | set the initial line style | – |
+| 0038 | `KRHWSILS` | new_style (2 words, long) | set the initial line style | Windows |
 
 #### Kernel: graphics cursor
 
@@ -1038,10 +1069,10 @@ The graphics cursor; `LSDGC`, `LSSGC` and `LSRGC`, which define its shapes, are 
 | Opcode | Name | Parameters | Purpose | Used by |
 | --- | --- | --- | --- | --- |
 | 007E | `KRGCFR` | – | freeze the cursor: stop drawing it but leave it shown | Windows |
-| 007F | `LSDGC` | cursor_id, xhot, yhot (1 word each), then a BITMAP: w, h, ptch, fmt (1 word each; fmt 0x0101), then 2 × h × ptch data words (first-pass image, then second-pass image) | define a graphics cursor shape | – |
-| 0080 | `LSSGC` | cursor_id (1 word) | select the graphics cursor shape | – |
+| 007F | `LSDGC` | cursor_id, xhot, yhot (1 word each), then a BITMAP: w, h, ptch, fmt (1 word each; fmt 0x0101), then 2 × h × ptch data words (first-pass image, then second-pass image) | define a graphics cursor shape | Windows |
+| 0080 | `LSSGC` | cursor_id (1 word) | select the graphics cursor shape | Windows |
 | 0081 | `LSRGC` | cursor_id (1 word; negative = all) | remove a graphics cursor definition | – |
-| 0082 | `KRGCSDA` | gcspec: GCATTR, 11 words (tdef1, mask1, fcol1, bcol1, bop1, tdef2, mask2, fcol2, bcol2, bop2, full_screen); in display mode 2 an HGCATTR instead | set the cursor drawing attributes | – |
+| 0082 | `KRGCSDA` | gcspec: GCATTR, 11 words (tdef1, mask1, fcol1, bcol1, bop1, tdef2, mask2, fcol2, bcol2, bop2, full_screen); in display mode 2 an HGCATTR instead | set the cursor drawing attributes | Windows |
 | 0083 | `KRGCEN` | – | enable the graphics cursor and draw it | Windows |
 | 0084 | `KRGCDI` | – | disable the graphics cursor and remove it | testglobe, Windows |
 | 0085 | `KRGCMV` | x, y (1 word each) | move the graphics cursor hot spot | – |
@@ -1054,7 +1085,7 @@ Logical LUTs: selecting, modifying, reading, plane masks and blinking.
 | Opcode | Name | Parameters | Purpose | Used by |
 | --- | --- | --- | --- | --- |
 | 0032 | `LSLUTSL` | log_lut, phy_lut (1 word each) | load a logical LUT into a physical LUT | testglobe |
-| 0033 | `LSLUTMD` | log_lut, first_entry, nentries (1 word each), then nentries × red, green, blue (1 word each) | modify entries of a logical LUT | testglobe |
+| 0033 | `LSLUTMD` | log_lut, first_entry, nentries (1 word each), then nentries × red, green, blue (1 word each) | modify entries of a logical LUT | testglobe, Windows |
 | 0034 | `LSLUTRD` | log_lut, first_entry, nentries (1 word each); reply: nentries × red, green, blue (1 word each) | read entries of a logical LUT | testglobe |
 | 0035 | `LSLUTRS` | def_lut, log_lut (1 word each) | reset a logical LUT from the default LUT | – |
 | 0125 | `LSLUTPM` | phy_lut, bitmask (1 word each) | set the LUT output plane mask | testglobe |
@@ -1067,11 +1098,11 @@ Outline primitives in screen pixels, with `SCSORG` (the screen origin) and `SCST
 
 | Opcode | Name | Parameters | Purpose | Used by |
 | --- | --- | --- | --- | --- |
-| 0025 | `SCOLMVTO` | x, y (1 word each) | set the lineto-moveto position | – |
-| 0026 | `SCOLLNTO` | x, y (1 word each) | draw a line from the lineto-moveto position | – |
-| 0039 | `SCOLSW` | new_width (1 word) | set the screen outline width | – |
+| 0025 | `SCOLMVTO` | x, y (1 word each) | set the lineto-moveto position | Windows |
+| 0026 | `SCOLLNTO` | x, y (1 word each) | draw a line from the lineto-moveto position | Windows |
+| 0039 | `SCOLSW` | new_width (1 word) | set the screen outline width | Windows |
 | 003A | `SCOLSESHP` | begin_sh, middle_sh, end_sh (1 word each) | set line end and joint shapes | – |
-| 003C | `SCOLPLINE` | nvert (1 word), then nvert × x, y (1 word each) | draw a poly-line | – |
+| 003C | `SCOLPLINE` | nvert (1 word), then nvert × x, y (1 word each) | draw a poly-line | Windows |
 | 003D | `SCOLRECT` | x0, y0, x1, y1 (1 word each) | draw a rectangle outline | – |
 | 003E | `SCOLRRECT` | x0, y0, x1, y1, a, b (1 word each) | draw a rounded rectangle outline | – |
 | 003F | `SCOLELLIPSE` | a, b, cx, cy (1 word each) | draw an ellipse outline | – |
@@ -1081,7 +1112,7 @@ Outline primitives in screen pixels, with `SCSORG` (the screen origin) and `SCST
 | 0043 | `SCOLHSPLINE` | x0, y0, x1, y1, x2, y2, x3, y3, nsteps (1 word each) | draw a pseudo-Hermite spline from control points | – |
 | 0044 | `SCSTHINCR` | theta (1 word) | set the angle step used to draw curves | – |
 | 0045 | `SCOLPLYGN` | nvert (1 word), then nvert × x, y (1 word each) | draw a closed polygon outline | – |
-| 0046 | `SCOLSMODE` | mode (1 word: low byte line-style continuity, high byte draw last point) | set the outline mode | – |
+| 0046 | `SCOLSMODE` | mode (1 word: low byte line-style continuity, high byte draw last point) | set the outline mode | Windows |
 | 0047 | `SCOLHPEARC` | sth, eth (2 words each, FIXPT), a, b, cx, cy (1 word each) | draw a high-precision elliptic arc | – |
 | 0048 | `SCSORG` | x, y (1 word each) | set the screen origin | testglobe |
 
@@ -1091,7 +1122,7 @@ Filled primitives in screen pixels.
 
 | Opcode | Name | Parameters | Purpose | Used by |
 | --- | --- | --- | --- | --- |
-| 004F | `SCARRECT` | x0, y0, x1, y1 (1 word each) | fill a rectangle | – |
+| 004F | `SCARRECT` | x0, y0, x1, y1 (1 word each) | fill a rectangle | Windows |
 | 0050 | `SCARRRECT` | x0, y0, x1, y1, a, b (1 word each) | fill a rounded rectangle | – |
 | 0051 | `SCARAPLYGN` | nvert (1 word), then nvert × x, y (1 word each) | fill a polygon using the alternate (even-odd) rule | – |
 | 0052 | `SCARWPLYGN` | nvert (1 word), then nvert × x, y (1 word each) | fill a polygon using the winding-number rule | testglobe |
@@ -1109,12 +1140,12 @@ Area and wide-line patterns, fonts, and text in screen coordinates.
 
 | Opcode | Name | Parameters | Purpose | Used by |
 | --- | --- | --- | --- | --- |
-| 003B | `LSSWLAPAT` | apat_id (1 word) | select the wide-line fill pattern | – |
-| 0058 | `LSDAPAT` | fillpat_id (1 word), then a BITMAP: w, h, ptch, fmt (1 word each), then h × ptch pattern words (monochrome) or x, y of a screen area (1 word each; polychrome, ptch = 0) | define a fill pattern | – |
-| 0059 | `LSSAFAPAT` | apat_id (1 word) | select the area fill pattern | testglobe |
+| 003B | `LSSWLAPAT` | apat_id (1 word) | select the wide-line fill pattern | Windows |
+| 0058 | `LSDAPAT` | fillpat_id (1 word), then a BITMAP: w, h, ptch, fmt (1 word each), then h × ptch pattern words (monochrome) or x, y of a screen area (1 word each; polychrome, ptch = 0) | define a fill pattern | Windows |
+| 0059 | `LSSAFAPAT` | apat_id (1 word) | select the area fill pattern | testglobe, Windows |
 | 005A | `LSRAPAT` | apat_id (1 word; negative = all) | remove a fill pattern definition | – |
-| 0065 | `LSDFONT` | font_id (1 word), then a FONT (13 header words, offset/width table, kerned pairs, font data; see Types) | define a raster or stroke font | – |
-| 0066 | `LSSFONT` | font_id (1 word) | select the current font | testglobe |
+| 0065 | `LSDFONT` | font_id (1 word), then a FONT (13 header words, offset/width table, kerned pairs, font data; see Types) | define a raster or stroke font | Windows |
+| 0066 | `LSSFONT` | font_id (1 word) | select the current font | testglobe, Windows |
 | 0067 | `LSRFONT` | font_id (1 word; negative = all) | remove a font definition | – |
 | 0068 | `SCTXSSF` | xscale, yscale (2 words each, FIXPT) | set text scaling factors | testglobe |
 | 0069 | `SCTXSBLROT` | baseline_angle (1 word) | set the text baseline rotation angle | – |
@@ -1126,7 +1157,7 @@ Area and wide-line patterns, fonts, and text in screen coordinates.
 | 006F | `SCTXSLM` | lightmask (1 word) | set the lightening (dimming) mask | – |
 | 0070 | `SCTXSBF` | bolding_factor (1 word) | set the bolding factor | – |
 | 0071 | `SCTXSWPW` | width (1 word) | set the word placement (justification) width | – |
-| 0072 | `SCTXSTRING` | x, y, length (1 word each), then length character codes (1 word each); reply depends on SCTXSDMODE: bit 1 gives each character's top-left corner, bit 2 the string's 4 extent corners (x, y, 1 word each) | draw a text string in screen coordinates | testglobe |
+| 0072 | `SCTXSTRING` | x, y, length (1 word each), then length character codes (1 word each); reply depends on SCTXSDMODE: bit 1 gives each character's top-left corner, bit 2 the string's 4 extent corners (x, y, 1 word each) | draw a text string in screen coordinates | testglobe, Windows |
 | 0073 | `SCTXSINCS` | inter_char (1 word) | set intercharacter spacing | – |
 | 0074 | `SCTXEXTENT` | x, y, length (1 word each), then length character codes (1 word each); reply: 4 corners as x, y (1 word each) | compute a string's corner points without drawing it | – |
 | 0075 | `SCTXSBX` | extra_space (2 words, FIXPT) | set extra space between words | – |
@@ -1222,7 +1253,7 @@ Bit maps kept on the board, and copies between them and the screen.
 
 | Opcode | Name | Parameters | Purpose | Used by |
 | --- | --- | --- | --- | --- |
-| 011E | `LSCPBMZM` | spx, spy, dpx, dpy, sizex, sizey (1 word each), zoomx, zoomy (2 words each, FIXPT) | copy from the current bit map to the screen with zoom | – |
+| 011E | `LSCPBMZM` | spx, spy, dpx, dpy, sizex, sizey (1 word each), zoomx, zoomy (2 words each, FIXPT) | copy from the current bit map to the screen with zoom | Windows |
 | 011F | `LSBMARMSK` | spx, spy, dpx, dpy, sizex, sizey (1 word each) | paint the area fill pattern through the current bit map mask | – |
 | 0128 | `LSCBM` | bm_id (1 word), then w, h, ptch, fmt (1 word each) | create a bit map storage area in local RAM | Windows |
 | 0129 | `LSSBM` | bm_id (1 word) | select the current bit map storage area | testglobe, Windows |
@@ -1237,15 +1268,15 @@ Errors, inquiries, timing, emulation, picking, clipping planes and object tables
 
 | Opcode | Name | Parameters | Purpose | Used by |
 | --- | --- | --- | --- | --- |
-| 000B | `LSINQMEM` | –; reply: free words (2 words, long) | report the free local RAM | – |
+| 000B | `LSINQMEM` | –; reply: free words (2 words, long) | report the free local RAM | Windows |
 | 0013 | `LSERROR` | flag (1 word) | enable or disable error reporting in the ERROR register | testglobe |
 | 0087 | `LSINQGCP` | –; reply: x, y (1 word each) | report the graphics cursor position | – |
 | 0120 | `LSSKIP` | num_words (1 word) | skip the next words of FIFO or command list data | – |
 | 0121 | `LSWAIT` | frames (1 word) | pause command execution for a number of frames | – |
 | 0122 | `LSNOOP` | – | do nothing (padding and FIFO synchronization) | Windows |
-| 0124 | `LSEMULEN`† | restore_flag (1 word): no page in this manual; Matrox's binding, PGCIMG and testglobe send 1 | turn the board's graphics adapter emulation back on | testglobe |
-| 012F | `LSINQSYS` | –; reply: 10 words (screen width and height, colors, LUTs and DAC size, frame buffer width, height, pitch and format, board type, version) | report system parameters | testglobe |
-| 0130 | `LSINQ` | inq_index (1 word); reply: count (1 word), then count words (count 0 for an unknown index) | report one shell parameter | testglobe |
+| 0124 | `LSEMULEN`† | restore_flag (1 word): no page in this manual; Matrox's binding, PGCIMG and testglobe send 1 | turn the board's graphics adapter emulation back on | testglobe, Windows |
+| 012F | `LSINQSYS` | –; reply: 10 words (screen width and height, colors, LUTs and DAC size, frame buffer width, height, pitch and format, board type, version) | report system parameters | testglobe, Windows |
+| 0130 | `LSINQ` | inq_index (1 word); reply: count (1 word), then count words (count 0 for an unknown index) | report one shell parameter | testglobe, Windows |
 | 0131 | `LSPKEN` | x, y, half_xsize, half_ysize (1 word each); the shell then reports the 32-bit pick ID (2 words) to the host when drawing touches the aperture | enable pick mode with a pick aperture | – |
 | 0132 | `LSPKDI` | – | disable pick mode | – |
 | 0133 | `LSPKSIDL` | low_id (1 word) | set the low word of the pick ID | – |
