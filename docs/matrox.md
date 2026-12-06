@@ -739,9 +739,8 @@ What these drivers mean for boards testglobe has not been tried on:
   notice after two seconds; Escape ends it.
 - **The 3D commands.** testglobe's board transforms use `PROJCT`, `DISTAN`, `CLIPH`,
   `CLIPY`, `MDORG`, `MDROTZ`, `VWRPT`, `VWROTX` and `POLY3`, which the IBM and PG-640A
-  manuals document, but none of AutoCAD's drivers sends them, so other compatible
-  boards may not have them. Such a board reports error 6 (opcode not recognized),
-  which stops the program at startup.
+  manuals document, but none of AutoCAD's drivers sends them. The AutoCAD drivers
+  appear to work in the same fashion as our software or host-side transform mode.
 
 ## Command reference
 
