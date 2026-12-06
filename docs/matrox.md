@@ -1,5 +1,8 @@
 # Matrox LibShell and PGC
 
+The Matrox LibShell and PGC driver covers all 1980s era 3D cards (pre-TIGA) as they are
+documented.
+
 ## Requirements
 
 MS-DOS on an 8086 or later, Microsoft C 7.0 with its huge-model runtime and NMAKE,
