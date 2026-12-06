@@ -945,7 +945,8 @@ def main():
         # a LIB Shell board it falls back to a PGC-compatible board.
         for profile in mtx_profiles + ("absent", "pgc", "pg640a", "pgc-startup", "pgc-timeout",
                                        "pgc-1280", "pgc-badview", "pgc-viewdiffer",
-                                       "pgc-outofstep", "pgc-wait"):
+                                       "pgc-outofstep", "pgc-wait", "pgc-noflag21",
+                                       "pgc-cancel"):
             run([str(output / "matrox"), profile])
 
 

@@ -55,6 +55,8 @@ static unsigned long sim_time, last_access, last_run, last_vsync, port_reads;
  * on a restart; cold_frames, vertical interrupts before a cold restart in
  * progress finishes. */
 static int hold_model, warm_ignored, self_test_loop;
+/* A compatible board without FLAGRD 21: no answer, and error 1. */
+static int no_flag21;
 static unsigned int cold_frames, warm_restarts, cold_restarts;
 /* IBM display flags: the DISPLA being carried out (-1 for none), and a
  * board that ignores the next one. */
@@ -146,6 +148,10 @@ static int parameter_length(unsigned char opcode, const unsigned char *bytes,
         case 0xB1: case 0x81: case 0xEE: return 4;
         case 0xE6: assert(pg640a_model); return 4;
         case 0xB2: case 0x10: return 8;
+        case 0xE7: return 32;
+        case 0xEA: return 2;
+        case 0xEB: return 1;
+        case 0xCA: assert(pg640a_model); return 1;
         case 0x91: case 0xA1: return 12;
         case 0xB3: return 16;
         case 0x32: return available < 2U ? -1 : 1 + 12 * bytes[1];
@@ -168,6 +174,7 @@ static unsigned int reply_length(const unsigned char *command)
 {
     if (command[0] != 0x51) return 0U;
     if (command[1] == 30 && !pg640a_model) return 0U;
+    if (command[1] == 21 && no_flag21) return 0U;
     return command[1] == 21 ? 8U : 1U;
 }
 
@@ -199,6 +206,13 @@ static void execute(int which, const unsigned char *command, unsigned int length
     if (command[0] == 0x51)
     {
         if (command[1] == 30 && !pg640a_model) return; /* IBM: no such flag */
+        if (command[1] == 21 && no_flag21)
+        {
+            /* Parameter out of range. */
+            area[0x200 + area[0x304]] = 1;
+            area[0x304] = (unsigned char)(area[0x304] + 1);
+            return;
+        }
         if (command[1] == 21)
         {
             reply(area, 0); reply(area, 0);
@@ -386,7 +400,7 @@ static void reset(int kind0, int kind1, int model_640a)
     hex_mode[0] = hex_mode[1] = 0;
     pending_count = 0; logged_count = 0; current_color = 0;
     paused_runs = 0UL; overrun = overwritten = 0; stall_errors = 0; queued_errors = 0;
-    hold_model = warm_ignored = self_test_loop = 0;
+    hold_model = warm_ignored = self_test_loop = no_flag21 = 0;
     cold_frames = warm_restarts = cold_restarts = 0U;
     display_asked = -1; display_ignore_once = 0;
     no_faults();
@@ -444,6 +458,21 @@ static void statistics(unsigned long *retries, unsigned long *misreads,
                        unsigned int *spacing, int *light)
 {
     pgc_statistics(retries, misreads, spacing, light);
+}
+
+/* Search hooks: the notice records when and where; the search is ended
+ * cancel_after cycles after the notice (never with 0). */
+static unsigned int notices, noticed_segment;
+static unsigned long noticed_at, cancel_after;
+static void search_notice(unsigned int segment)
+{
+    ++notices;
+    noticed_segment = segment;
+    noticed_at = sim_time;
+}
+static int search_cancelled(void)
+{
+    return cancel_after != 0UL && notices != 0U && sim_time >= noticed_at + cancel_after;
 }
 
 /* Commands whose bytes the board must run exactly: every value from 0 to
@@ -540,12 +569,13 @@ int main(void)
     pgc_lutsav(); pgc_lutint(255); pgc_lut(5, 0xFF, 0x80, 0x1F);
     pgc_vwport(0, 639, 0, 479); pgc_projct(69); pgc_cliph(0); pgc_clipy(0);
     pgc_mdiden(); pgc_mdrotz(-1); pgc_vwiden(); pgc_vwrotx(359); pgc_tjust(1, 3);
+    pgc_linfun(0); pgc_linpat(0xFFFFU);
     {
         static const unsigned char simple[] = {
             0x04, 0xD0, 0, 0x0F, 7, 0x06, 200, 0xE9, 1, 0xED, 0xEC, 255,
             0xEE, 5, 15, 8, 1, 0xB2, 0, 0, 0x7F, 2, 0, 0, 0xDF, 1, 0xB0, 69,
             0xAA, 0, 0xAB, 0, 0x90, 0x95, 0xFF, 0xFF, 0xA0, 0xA3, 0x67, 1,
-            0x85, 1, 3
+            0x85, 1, 3, 0xEB, 0, 0xEA, 0xFF, 0xFF
         };
         expect(simple, sizeof(simple));
     }
@@ -594,6 +624,12 @@ int main(void)
         };
         expect(poly, sizeof(poly));
     }
+    /* AREAPT: 16 Ints, all FFFFh for a solid pattern. */
+    pgc_areapt(0xFFFFU);
+    settle();
+    assert(logged_count == 33U && logged[0] == 0xE7);
+    for (i = 1; i < 33U; ++i) assert(logged[i] == 0xFF);
+    logged_count = 0;
     pgc_move(8.0, 471.0); pgc_tsize(8.0); pgc_text("FPS \"7\"");
     {
         static const unsigned char text[] = {
@@ -676,9 +712,9 @@ int main(void)
     areas[0][0x3F8] = 2;
     assert(pgc_open() && pgc_matrox() && pgc_board() == 2U && !pgc_ibm());
     expect_probe(TRUE);
-    pgc_lut(5, 0xFF, 0x80, 0x1F); pgc_projct(69);
+    pgc_lut(5, 0xFF, 0x80, 0x1F); pgc_projct(69); pgc_colmod(1);
     {
-        static const unsigned char matrox[] = { 0xE6, 5, 0xFF, 0x80, 0x1F, 0xB0, 69, 0 };
+        static const unsigned char matrox[] = { 0xE6, 5, 0xFF, 0x80, 0x1F, 0xB0, 69, 0, 0xCA, 1 };
         expect(matrox, sizeof(matrox));
     }
     pgc_close();
@@ -713,7 +749,7 @@ int main(void)
     assert(pgc_open() && pgc_ibm() && pgc_board() == 3U);
     expect_probe(FALSE);
     pgc_close();
-    puts("PASS PGC identification: Matrox boards answering FLAGRD 30 get 8-bit LUTX and the two-byte PROJCT; IBM's self-test results mark an IBM PGC whatever its type byte reads, and it is not asked for flag 30");
+    puts("PASS PGC identification: Matrox boards answering FLAGRD 30 get 8-bit LUTX, the two-byte PROJCT and COLMOD; IBM's self-test results mark an IBM PGC whatever its type byte reads, and it is not asked for flag 30");
 
     /* FLAGRD 21 reads the viewport as four hex-mode Ints. */
     reset(KIND_PGC, KIND_ABSENT, 1);
@@ -721,11 +757,34 @@ int main(void)
     assert(pgc_open());
     {
         unsigned int x1 = 9U, x2 = 9U, y1 = 9U, y2 = 9U;
-        assert(pgc_viewport(&x1, &x2, &y1, &y2));
+        assert(pgc_viewport(&x1, &x2, &y1, &y2) == 1);
         assert(x1 == 0U && x2 == 1279U && y1 == 0U && y2 == 1023U);
+        /* The FLAGRD 4 behind it was answered and read too. */
+        pgc_color(33);
+        assert(pgc_flagrd(4, &value, 1) && value == 33 && pgc_take_errors() == 0U);
     }
     pgc_close();
-    puts("PASS PGC viewport: FLAGRD 21 returns x1, x2, y1 and y2 as two-byte Ints");
+    /* A compatible board without flag 21 answers only the FLAGRD 4 behind
+     * it: that is known within two seconds, its error is dropped, and the
+     * replies stay in step. */
+    reset(KIND_PGC, KIND_ABSENT, 0);
+    areas[0][0x3F8] = 2; areas[0][0x3FB] = 0;
+    no_flag21 = 1;
+    assert(pgc_open() && !pgc_ibm() && !pgc_matrox());
+    {
+        unsigned int x1 = 9U, x2 = 9U, y1 = 9U, y2 = 9U;
+        before = sim_time;
+        assert(pgc_viewport(&x1, &x2, &y1, &y2) == 0 && !pgc_failed());
+        assert(sim_time - before < 2500000UL && pgc_take_errors() == 0U);
+        pgc_color(44);
+        assert(pgc_flagrd(4, &value, 1) && value == 44 && pgc_take_errors() == 0U);
+        /* A board that stops answering is a communication failure. */
+        paused_runs = 0xFFFFFFFFUL;
+        assert(pgc_viewport(&x1, &x2, &y1, &y2) == -1 && pgc_failed());
+        paused_runs = 0;
+    }
+    pgc_close();
+    puts("PASS PGC viewport: FLAGRD 21 returns x1, x2, y1 and y2 as two-byte Ints; a board without the flag is told by the FLAGRD 4 behind it within two seconds, with its error dropped, and a silent board fails");
 
     /* No board at C6000h: shared memory without a processor gets no
      * answer, even after both restarts, and gets its flag back; nothing
@@ -741,6 +800,35 @@ int main(void)
     assert(pgc_open() && pgc_segment() == 0xC640U && hex_mode[1]);
     pgc_close();
     puts("PASS PGC absence: memory without a board processor and an empty address both fail the probe, restoring the flag they touched; a board at C6400h is found next");
+
+    /* Memory with no board behind it takes some seconds to give up on: the
+     * caller is told once two seconds have passed, and can end the search. */
+    reset(KIND_RAM, KIND_ABSENT, 0);
+    areas[0][0x308] = 0x5C;
+    pgc_set_search_hooks(search_notice, search_cancelled);
+    notices = 0U; cancel_after = 500000UL;
+    assert(!pgc_open() && pgc_search_cancelled());
+    assert(notices == 1U && noticed_segment == 0xC600U);
+    assert(noticed_at >= 2000000UL && sim_time < noticed_at + 1000000UL);
+    assert(areas[0][0x308] == 0x5C);
+    /* Not ended: the whole search runs, with one notice. */
+    reset(KIND_RAM, KIND_ABSENT, 0);
+    notices = 0U; cancel_after = 0UL;
+    assert(!pgc_open() && !pgc_search_cancelled() && notices == 1U);
+    assert(sim_time > 10000000UL);
+    /* A board that answers at once is found without a notice. */
+    reset(KIND_PGC, KIND_ABSENT, 0);
+    notices = 0U; cancel_after = 500000UL;
+    assert(pgc_open() && !pgc_search_cancelled() && notices == 0U);
+    /* The search's hooks play no part once the board is found: a wait of
+     * over two seconds gives no notice. */
+    paused_runs = 160000UL;
+    for (i = 0; i < 300U; ++i) pgc_color(1);
+    assert(!pgc_failed() && notices == 0U);
+    paused_runs = 0;
+    pgc_close();
+    pgc_set_search_hooks(NULL, NULL);
+    puts("PASS PGC search: memory with no board behind it is announced after two seconds and the caller can end the search, restoring the flag; a board that answers is found without a notice, and the hooks play no part afterwards");
 
     /* A fast host: the board's processor runs only between host accesses,
      * so every wait must leave the bus alone between polls. */

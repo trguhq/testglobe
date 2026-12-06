@@ -517,8 +517,9 @@ pointer keywords removed for host compilation.
   commands by the IBM reference's lengths, switches between ASCII and hexadecimal
   modes on `CX` and `CA`, answers `FLAGRD` (flag 4 with the current color), waits for
   room for a reply, and reports injected errors. Opcodes, parameters, Reals (integer
-  word first, saturated), 4-bit `LUT` components and quoted `TEXT` must match the
-  reference. Writes must wait for room across the pointer wrap, a full error FIFO that
+  word first, saturated), 4-bit `LUT` components, quoted `TEXT`, a solid `AREAPT`,
+  `LINFUN` and `LINPAT` must match the reference, and Matrox boards' `COLMOD` the
+  PG-640A manual. Writes must wait for room across the pointer wrap, a full error FIFO that
   stops the board must be drained, and a board that stops taking commands must end
   communication by the deadline without overrunning the FIFO. The probe must send
   `CX`, `COLOR 5Ah`/`FLAGRD 4` and `COLOR A5h`/`FLAGRD 4`, reject plain memory and an
@@ -527,7 +528,9 @@ pointer keywords removed for host compilation.
   two-byte `PROJCT`; a board that does not answer must get `LUT` and the one-byte
   angle, and a board with IBM's self-test results must count as an IBM PGC, and not
   be asked, whatever its type byte reads. `FLAGRD 21` must return the viewport's four
-  Ints. Closing must let queued commands run, restore ASCII mode and error reporting,
+  Ints, with the `FLAGRD 4` behind it read too; a board without flag 21, which
+  answers only that `FLAGRD 4` and reports error 1, must be known within two seconds
+  with its error dropped and its replies in step, and a silent board must fail. Closing must let queued commands run, restore ASCII mode and error reporting,
   and leave a sixth of a second for a display switch.
 - **PGC timing and restarts:** simulated time counts port reads and accesses, and
   restart flags and display flags change only at vertical interrupts. In a fast-host
@@ -554,6 +557,11 @@ pointer keywords removed for host compilation.
   must not be reported; and a host read pointer ahead of the board's must step back.
   `pgc_set_spacing()` (`PGCWAIT`) must hold its value whatever happens, and 0 must
   restore adaptive spacing.
+- **PGC search:** with plain memory at C6000h, the caller's notice must come once,
+  after two seconds, and its cancel hook must end the search within a second,
+  restoring the flag the test changed; without the cancel, the whole search must run
+  with one notice. A board that answers at once must be found without a notice, and
+  the hooks must play no part in waits after the board is found.
 - **PGC display switches:** an IBM PGC's display flags must confirm `DISPLA`, which
   must be sent again when the simulated board ignores it, and a board that stops
   answering while it shows graphics must get a cold restart back to its emulator
@@ -592,8 +600,9 @@ pointer keywords removed for host compilation.
   `bad-resolution` (800 × 400) must stop initialization naming the size. `pgc-1280`
   sizes a Matrox PG-1280-style board from two agreeing `RESETF` viewports;
   `pgc-badview` keeps 640 × 480 when the viewport does not start at 0,0, and
-  `pgc-viewdiffer` when the two answers differ. An IBM PGC must never be asked. Each
-  PGC profile also checks the board name in the startup report.
+  `pgc-viewdiffer` when the two answers differ, and `pgc-noflag21` for a compatible
+  board without flag 21, asked only once. An IBM PGC must never be asked. Each PGC
+  profile also checks the board name in the startup report.
 - **PGC driver:** the `pgc`, `pg640a`, `pgc-startup` and `pgc-timeout` profiles
   record the driver's PGC commands with no LIB Shell board present. The board's LUT
   must be saved before the palette changes and graphics shown, all 256 entries must
@@ -605,7 +614,12 @@ pointer keywords removed for host compilation.
   must retry the frame with host transforms and `S` must restore PGC transforms,
   while memory errors and errors from host-projected fills must stop the program. A
   rejected projection at startup must keep graphics with host transforms, and a board
-  that stops answering must be reported and only closed at exit. In `pgc-outofstep`
+  that stops answering must be reported and only closed at exit. Every PGC profile
+  requires a solid `AREAPT`, `LINFUN 0` and a solid `LINPAT` after `RESETF`, before
+  the LUT is saved, and `COLMOD 1` on Matrox boards only. In `pgc-cancel` the search
+  must announce itself, Escape and then Ctrl-Break (through the installed INT 23h
+  routine) must each end it, and initialization must stop with `Stopped looking for a
+  PGC` before any command. In `pgc-outofstep`
   a `FLAGRD 4` answer other than the current color must stop communication, and
   `pgc-wait` must pass `PGCWAIT=16` to the PGC module before it opens the board.
   `PGCWAIT` values from 1 to 1000 must be accepted and others rejected. Otherwise

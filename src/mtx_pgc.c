@@ -82,6 +82,8 @@
 #define PGC_RESET_TICKS (15UL * (unsigned long)CLOCKS_PER_SEC)
 /* The firmware finishes a display switch over the next frames. */
 #define PGC_SWITCH_TICKS ((unsigned long)CLOCKS_PER_SEC / 6UL)
+/* A search for a board that has taken this long is announced. */
+#define PGC_NOTICE_TICKS (2UL * (unsigned long)CLOCKS_PER_SEC)
 /* Port reads in a pause between polls: ISA I/O cycles of a microsecond or
  * more each, so the board's 8088 has the bus for all but a few percent of
  * a wait. */
@@ -152,8 +154,16 @@ static unsigned int pgc_rechecks;
 /* The error enable flag holds the 1 the probe wrote, which no failed read
  * returns (see pgc_bus_works). */
 static int pgc_canary;
-/* The host's read pointers, and replies asked for and not read yet. */
-static unsigned int pgc_reply_read, pgc_error_read, pgc_due;
+/* The host's read pointers, replies asked for and not read yet, and the
+ * bytes the last pgc_read() got. */
+static unsigned int pgc_reply_read, pgc_error_read, pgc_due, pgc_received;
+/* Looking for a board (pgc_open): the caller's hooks, whether the notice
+ * was given and the search given up, and the time it has taken. */
+static void (*pgc_notice)(unsigned int segment);
+static int (*pgc_cancel)(void);
+static int pgc_searching, pgc_noticed, pgc_gave_up, pgc_search_started;
+static unsigned long pgc_search_elapsed;
+static clock_t pgc_search_previous;
 
 typedef struct Pgc_wait
 {
@@ -197,14 +207,35 @@ static void pgc_wait_begin(Pgc_wait *wait)
     wait->started = FALSE;
 }
 
-/* Pause, then TRUE once limit ticks of forward clock time have passed; a
- * clock step backward neither ends the wait nor restarts it. */
+/* While looking for a board: once the search has taken PGC_NOTICE_TICKS,
+ * the caller is told, since memory with no board behind it takes some
+ * seconds to give up on; and the caller may end the search. TRUE once it
+ * has been given up. */
+static int pgc_search_step(clock_t now)
+{
+    if (pgc_search_started && now > pgc_search_previous)
+        pgc_search_elapsed += (unsigned long)(now - pgc_search_previous);
+    pgc_search_previous = now;
+    pgc_search_started = TRUE;
+    if (!pgc_noticed && pgc_search_elapsed >= PGC_NOTICE_TICKS && pgc_notice != NULL)
+    {
+        pgc_noticed = TRUE;
+        pgc_notice(pgc_seg);
+    }
+    if (!pgc_gave_up && pgc_cancel != NULL && pgc_cancel()) pgc_gave_up = TRUE;
+    return pgc_gave_up;
+}
+
+/* Pause, then TRUE once limit ticks of forward clock time have passed, or
+ * the search for a board was given up; a clock step backward neither ends
+ * the wait nor restarts it. */
 static int pgc_wait_over(Pgc_wait *wait, unsigned long limit)
 {
     clock_t now;
     pgc_pause();
     now = PGC_CLOCK();
     if (now == (clock_t)-1) return TRUE;
+    if (pgc_searching && pgc_search_step(now)) return TRUE;
     if (wait->started && now > wait->previous)
     {
         if ((unsigned long)(now - wait->previous) >= limit - wait->elapsed)
@@ -221,6 +252,13 @@ unsigned int pgc_board(void) { return pgc_board_type; }
 int pgc_ibm(void) { return pgc_board_type == PGC_BOARD_IBM && !pgc_is_matrox; }
 int pgc_failed(void) { return pgc_stopped; }
 int pgc_was_restarted(void) { return pgc_restarted; }
+int pgc_search_cancelled(void) { return pgc_gave_up; }
+
+void pgc_set_search_hooks(void (*notice)(unsigned int segment), int (*cancelled)(void))
+{
+    pgc_notice = notice;
+    pgc_cancel = cancelled;
+}
 unsigned int pgc_segment(void) { return pgc_seg; }
 
 void pgc_set_spacing(unsigned int reads)
@@ -615,20 +653,23 @@ static void pgc_real(double value)
     pgc_fixed(fixed);
 }
 
-/* Wait for count read-back bytes. A failed wait ends communication only
- * when fail is set; probes and identification just report it. A board
+/* Wait for count read-back bytes, of which asked are newly requested (a
+ * request whose reply is read in pieces counts them all with the first). A
+ * failed wait ends communication only when fail is set; probes and
+ * identification just report it, and pgc_received says how many came. A board
  * write pointer claiming more replies than were asked for is a misread,
  * and is taken as no reply yet; the same claim eight times in a row means
  * the host's read pointer is wrong, and the newest replies are the ones
  * asked for. */
-static int pgc_read(unsigned char *reply, unsigned int count,
+static int pgc_read(unsigned char *reply, unsigned int count, unsigned int asked,
                     unsigned long limit, int fail)
 {
     Pgc_wait wait;
     unsigned int write, last = 256U, same = 0U;
     unsigned char value;
+    pgc_received = 0U;
     if (!pgc_found || pgc_stopped) return FALSE;
-    if (pgc_due != PGC_ANY) pgc_due += count;
+    if (pgc_due != PGC_ANY) pgc_due += asked;
     pgc_publish();
     pgc_wait_begin(&wait);
     while (count != 0U && !pgc_stopped)
@@ -654,6 +695,7 @@ static int pgc_read(unsigned char *reply, unsigned int count,
             if (pgc_got)
             {
                 *reply++ = value;
+                ++pgc_received;
                 pgc_reply_read = (pgc_reply_read + 1U) & 255U;
                 if (!pgc_set(PGC_IN_READ, (unsigned char)pgc_reply_read)) break;
                 if (pgc_due != PGC_ANY && pgc_due != 0U) --pgc_due;
@@ -679,20 +721,41 @@ int pgc_flagrd(unsigned char flag, unsigned char *reply, unsigned int bytes)
 {
     pgc_byte(0x51U);
     pgc_byte(flag);
-    return pgc_read(reply, bytes, pgc_limit, TRUE);
+    return pgc_read(reply, bytes, bytes, pgc_limit, TRUE);
 }
 
-/* FLAGRD 21: the viewport's x1, x2, y1 and y2 as hex-mode Ints. */
+static void pgc_discard(void);
+
+/* FLAGRD 21: the viewport's x1, x2, y1 and y2 as hex-mode Ints. A FLAGRD 4
+ * behind it tells a board without the flag, which answers only that one:
+ * its single byte comes first, and no more follow within the probe's
+ * deadline. Any error the board reports for the missing flag is dropped. */
 int pgc_viewport(unsigned int *x1, unsigned int *x2, unsigned int *y1,
                  unsigned int *y2)
 {
-    unsigned char reply[8];
-    if (!pgc_flagrd(21U, reply, 8U)) return FALSE;
-    *x1 = reply[0] | ((unsigned int)reply[1] << 8);
-    *x2 = reply[2] | ((unsigned int)reply[3] << 8);
-    *y1 = reply[4] | ((unsigned int)reply[5] << 8);
-    *y2 = reply[6] | ((unsigned int)reply[7] << 8);
-    return TRUE;
+    unsigned char reply[9];
+    unsigned int errors;
+    pgc_drain_errors();
+    errors = pgc_errors;
+    pgc_byte(0x51U); pgc_byte(21U);
+    pgc_byte(0x51U); pgc_byte(4U);
+    if (!pgc_read(reply, 1U, 9U, pgc_limit, TRUE)) return -1;
+    if (pgc_read(reply + 1, 8U, 0U, PGC_PROBE_TICKS, FALSE))
+    {
+        *x1 = reply[0] | ((unsigned int)reply[1] << 8);
+        *x2 = reply[2] | ((unsigned int)reply[3] << 8);
+        *y1 = reply[4] | ((unsigned int)reply[5] << 8);
+        *y2 = reply[6] | ((unsigned int)reply[7] << 8);
+        return 1;
+    }
+    if (pgc_stopped || pgc_received != 0U)
+    {
+        pgc_stopped = TRUE;
+        return -1;
+    }
+    pgc_discard();
+    pgc_errors = errors;
+    return 0;
 }
 
 /* TRUE once the board clears a restart flag within limit ticks. */
@@ -754,6 +817,7 @@ static int pgc_hello(unsigned long limit)
     unsigned int write, read, n;
     unsigned char value;
     pgc_stopped = FALSE;
+    if (pgc_gave_up) return FALSE;
     pgc_wait_begin(&wait);
     do
     {
@@ -772,12 +836,12 @@ static int pgc_hello(unsigned long limit)
     pgc_byte(0x51U); pgc_byte(4U);
     for (n = 0; n < 1024U; ++n)
     {
-        if (!pgc_read(&value, 1U, limit, FALSE)) return FALSE;
+        if (!pgc_read(&value, 1U, 1U, limit, FALSE)) return FALSE;
         if (value != 0x5AU) continue;
         /* Old replies could hold 5Ah by chance. */
         pgc_byte(0x06U); pgc_byte(0xA5U);
         pgc_byte(0x51U); pgc_byte(4U);
-        if (!pgc_read(&value, 1U, limit, FALSE) || value != 0xA5U) return FALSE;
+        if (!pgc_read(&value, 1U, 1U, limit, FALSE) || value != 0xA5U) return FALSE;
         pgc_due = 0U;
         return TRUE;
     }
@@ -834,10 +898,13 @@ static int pgc_try(unsigned int segment)
             pgc_flag_clears(PGC_COLD_RESTART, PGC_RESET_TICKS))
         {
             if (pgc_hello(PGC_PROBE_TICKS)) goto found;
-            restarted = pgc_restart(PGC_WARM_RESTART, PGC_PROBE_TICKS);
-            pgc_discard();
-            if (pgc_hello(restarted ? PGC_WAIT_TICKS : PGC_PROBE_TICKS)) goto found;
-            if (pgc_restart(PGC_COLD_RESTART, PGC_WAIT_TICKS))
+            if (!pgc_gave_up)
+            {
+                restarted = pgc_restart(PGC_WARM_RESTART, PGC_PROBE_TICKS);
+                pgc_discard();
+                if (pgc_hello(restarted ? PGC_WAIT_TICKS : PGC_PROBE_TICKS)) goto found;
+            }
+            if (!pgc_gave_up && pgc_restart(PGC_COLD_RESTART, PGC_WAIT_TICKS))
             {
                 pgc_discard();
                 if (pgc_hello(PGC_WAIT_TICKS)) goto found;
@@ -857,9 +924,16 @@ int pgc_open(void)
     unsigned char replies[2];
     unsigned int i;
     pgc_is_matrox = pgc_showing = pgc_restarted = FALSE;
-    for (i = 0; i < sizeof(pgc_segments) / sizeof(pgc_segments[0]); ++i)
+    pgc_searching = TRUE;
+    pgc_noticed = pgc_gave_up = pgc_search_started = FALSE;
+    pgc_search_elapsed = 0UL;
+    for (i = 0; i < sizeof(pgc_segments) / sizeof(pgc_segments[0]) && !pgc_gave_up; ++i)
         if (pgc_try(pgc_segments[i])) break;
-    if (!pgc_found) return FALSE;
+    if (!pgc_found)
+    {
+        pgc_searching = FALSE;
+        return FALSE;
+    }
     /* IBM's self-test results mark an IBM PGC whatever its type byte reads,
      * so a misread type cannot send it Matrox's command forms. Both
      * manuals' FLAGRD takes one byte. Matrox's firmware answers flag 30
@@ -873,13 +947,18 @@ int pgc_open(void)
     {
         pgc_byte(0x51U); pgc_byte(30U);
         pgc_byte(0x51U); pgc_byte(4U);
-        if (pgc_read(replies, 2U, PGC_PROBE_TICKS, FALSE)) pgc_is_matrox = TRUE;
+        if (pgc_read(replies, 2U, 2U, PGC_PROBE_TICKS, FALSE)) pgc_is_matrox = TRUE;
         else if (!pgc_stopped) pgc_discard();
     }
     pgc_limit = PGC_WAIT_TICKS;
     (void)pgc_take_errors();
-    if (!pgc_stopped) return TRUE;
+    if (!pgc_stopped && !pgc_gave_up)
+    {
+        pgc_searching = FALSE;
+        return TRUE;
+    }
     pgc_close();
+    pgc_searching = FALSE;
     return FALSE;
 }
 
@@ -973,6 +1052,21 @@ void pgc_clears(unsigned char color) { pgc_byte(0x0FU); pgc_byte(color); pgc_pub
 void pgc_color(unsigned char color) { pgc_byte(0x06U); pgc_byte(color); pgc_publish(); }
 void pgc_prmfil(unsigned char flag) { pgc_byte(0xE9U); pgc_byte(flag); pgc_publish(); }
 void pgc_lutsav(void) { pgc_byte(0xEDU); pgc_publish(); }
+
+/* AREAPT: every one of the 16 rows of the area pattern mask is row. */
+void pgc_areapt(unsigned int row)
+{
+    unsigned int i;
+    pgc_byte(0xE7U);
+    for (i = 0; i < 16U; ++i) pgc_int((int)row);
+    pgc_publish();
+}
+
+void pgc_linfun(unsigned char function) { pgc_byte(0xEBU); pgc_byte(function); pgc_publish(); }
+void pgc_linpat(unsigned int pattern) { pgc_byte(0xEAU); pgc_int((int)pattern); pgc_publish(); }
+/* Matrox firmware only (PG-640A manual): 0 draws pattern and text-cell
+ * backgrounds in the BCOLOR color, 1 leaves them transparent. */
+void pgc_colmod(unsigned char mode) { pgc_byte(0xCAU); pgc_byte(mode); pgc_publish(); }
 void pgc_lutint(unsigned char state) { pgc_byte(0xECU); pgc_byte(state); pgc_publish(); }
 
 /* LUTX (E6h) takes 8-bit components on Matrox boards; LUT (EEh) takes

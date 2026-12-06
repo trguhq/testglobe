@@ -580,12 +580,34 @@ static void mtx_pgcwait_option(void)
     pgc_set_spacing((unsigned int)reads);
 }
 
+/* Looking for a PGC can take some seconds where memory with no board
+ * behind it sits at C6000h (as on Verticom M-series boards): say so, and
+ * let Escape, Ctrl-C or Ctrl-Break end the search. kbhit() is a DOS call,
+ * during which DOS also notices Ctrl-C and Ctrl-Break. */
+static int mtx_search_stopped;
+static void mtx_pgc_notice(unsigned int segment)
+{
+    fprintf(stderr, "Waiting for a PGC at %04X:0000 (Escape gives up)...\n", segment);
+}
+static int mtx_pgc_cancelled(void)
+{
+    int key;
+    while (!mtx_search_stopped && kbhit())
+    {
+        key = getch();
+        if (key == 27 || key == 3) mtx_search_stopped = TRUE;
+        else if (key == 0 || key == 0xE0) (void)getch();
+    }
+    return mtx_search_stopped || drv_dos_break_pending();
+}
+
 /* pgc_open() has selected hex mode and enabled error reports. LUTSAV keeps
  * the board's LUT for cleanup, which also restores the display it showed. */
 static void mtx_pgc_init(void)
 {
     unsigned char display;
     unsigned int x1, x2, y1, y2, again_x1, again_x2, again_y1, again_y2;
+    int answered;
     mtx_initialized = TRUE;
     if (atexit(mtx_cleanup) != 0)
     {
@@ -598,23 +620,33 @@ static void mtx_pgc_init(void)
         return;
     }
     mtx_pgc_display = display;
+    /* RESETF resets the drawing state on the IBM PGC and PG-640A, but
+     * AutoCAD's PGC driver also sends a solid area pattern, and other
+     * compatible boards may need it: solid fills and lines, replace mode.
+     * Matrox's RESETF leaves COLMOD alone, and its replace mode would put
+     * boxes behind the OSD's characters. */
     pgc_resetf();
+    pgc_areapt(0xFFFFU);
+    pgc_linfun(0U);
+    pgc_linpat(0xFFFFU);
+    if (pgc_matrox()) pgc_colmod(1U);
     /* The IBM PGC's screen is 640 x 480. Other boards report RESETF's
      * viewport, the whole screen. It is asked twice, since a misread size
-     * would put the globe off the screen; answers that differ, or are not
-     * a whole screen, keep 640 x 480. */
+     * would put the globe off the screen; answers that differ, are not a
+     * whole screen, or come from a board without flag 21 keep 640 x 480. */
     if (pgc_ibm()) (void)mtx_screen(DRV_WIN_WIDTH, DRV_WIN_HEIGHT);
     else
     {
-        if (!pgc_viewport(&x1, &x2, &y1, &y2) ||
-            !pgc_viewport(&again_x1, &again_x2, &again_y1, &again_y2))
+        answered = pgc_viewport(&x1, &x2, &y1, &y2);
+        if (answered > 0) answered = pgc_viewport(&again_x1, &again_x2, &again_y1, &again_y2);
+        if (answered < 0)
         {
             (void)mtx_failure("screen inquiry", 0U, TRUE, FALSE);
             return;
         }
-        if (x1 != again_x1 || x2 != again_x2 || y1 != again_y1 || y2 != again_y2 ||
-            x1 != 0U || y1 != 0U || x2 >= MTX_MAX_SIDE || y2 >= MTX_MAX_SIDE ||
-            !mtx_screen(x2 + 1U, y2 + 1U))
+        if (answered == 0 || x1 != again_x1 || x2 != again_x2 || y1 != again_y1 ||
+            y2 != again_y2 || x1 != 0U || y1 != 0U || x2 >= MTX_MAX_SIDE ||
+            y2 >= MTX_MAX_SIDE || !mtx_screen(x2 + 1U, y2 + 1U))
             (void)mtx_screen(DRV_WIN_WIDTH, DRV_WIN_HEIGHT);
     }
     strcpy(drv_name, mtx_pgc_name());
@@ -644,8 +676,10 @@ void drv_init(int *argc, char **argv)
         /* Without a LIB Shell board, a PGC-compatible board at C6000h or
          * C6400h, such as an IBM PGC or a Matrox PG-640A. */
         mtx_pgcwait_option();
+        pgc_set_search_hooks(mtx_pgc_notice, mtx_pgc_cancelled);
         if (!pgc_open())
         {
+            if (pgc_search_cancelled()) error("Stopped looking for a PGC");
             sprintf(message, "No LIB Shell board at segment %04Xh and no PGC at"
                     " C6000h or C6400h; download LIB SHELL or set PG1281",
                     mtx_ls_segment());

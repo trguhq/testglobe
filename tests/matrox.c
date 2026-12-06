@@ -400,14 +400,22 @@ int int86(int number, union REGS *input, union REGS *output)
     return 0;
 }
 
+/* One queued key, for the PGC search's Escape. */
+static int queued_key = -1;
 int kbhit(void)
 {
     static unsigned int break_polls;
     /* After Ctrl-Break a hung event loop fails instead of spinning. */
     if (break_exit) assert(++break_polls < 1000U);
-    return 0;
+    return queued_key >= 0;
 }
-int getch(void) { assert(!"Unexpected blocking keyboard read"); return 0; }
+int getch(void)
+{
+    int key = queued_key;
+    assert(key >= 0 && "Unexpected blocking keyboard read");
+    queued_key = -1;
+    return key;
+}
 
 static int board_absent;
 void lsinit(short handle, short address)
@@ -865,6 +873,13 @@ static unsigned int pgc_viewport_calls, pgc_show_calls, pgc_spacing = 9999U;
  * disagrees with the first. */
 static unsigned char pgc_board_color;
 static int pgc_out_of_step, pgc_view_differs;
+/* A compatible board without FLAGRD 21; a search ended with Escape and
+ * Ctrl-Break; and the drawing state set after RESETF (-1 for not set). */
+static int pgc_no_flag21, pgc_cancel_profile, pgc_cancelled;
+static void (*pgc_notice_hook)(unsigned int segment);
+static int (*pgc_cancel_hook)(void);
+static long pgc_area_row = -1L, pgc_line_function = -1L, pgc_line_pattern = -1L;
+static long pgc_color_mode = -1L;
 static unsigned char pgc_display = 1U;
 static unsigned char pgc_table[256][3], pgc_saved_table[256][3];
 static int pgc_table_saved, pgc_fill_mode, pgc_text_ready, pgc_text_size, pgc_aligned;
@@ -875,11 +890,34 @@ static void pgc_inject(unsigned int *remaining)
     --*remaining;
     pgc_errors |= 1U << pgc_injected_code;
 }
+void pgc_set_search_hooks(void (*notice)(unsigned int segment), int (*cancelled)(void))
+{
+    assert(pgc_open_calls == 0 && notice != NULL && cancelled != NULL);
+    pgc_notice_hook = notice;
+    pgc_cancel_hook = cancelled;
+}
+int pgc_search_cancelled(void) { return pgc_cancelled; }
 int pgc_open(void)
 {
     /* Only after the LIB Shell presence test fails. */
     assert(init_calls == 1 && board_absent && pgc_open_calls == 0);
+    assert(pgc_notice_hook != NULL && pgc_cancel_hook != NULL);
     ++pgc_open_calls;
+    if (pgc_cancel_profile)
+    {
+        /* A slow search is announced; Escape ends it, and so does
+         * Ctrl-Break, through the INT 23h routine installed first. */
+        pgc_notice_hook(0xC600U);
+        assert(!pgc_cancel_hook());
+        queued_key = 27;
+        assert(pgc_cancel_hook() && queued_key < 0);
+        mtx_search_stopped = FALSE;
+        assert(!pgc_cancel_hook());
+        test_dos_vectors[0x23]();
+        assert(pgc_cancel_hook());
+        pgc_cancelled = 1;
+        return 0;
+    }
     return pgc_profile;
 }
 unsigned int pgc_segment(void) { return pgc_board_640a ? 0xC640U : 0xC600U; }
@@ -889,6 +927,19 @@ int pgc_ibm(void) { return pgc_board_type == 3U && !pgc_board_640a; }
 int pgc_failed(void) { return pgc_timeout; }
 int pgc_was_restarted(void) { return 0; }
 void pgc_set_spacing(unsigned int reads) { assert(pgc_open_calls == 0); pgc_spacing = reads; }
+/* After RESETF and before the LUT is saved. */
+void pgc_areapt(unsigned int row) { assert(pgc_resets == 1 && !pgc_table_saved); pgc_area_row = (long)row; }
+void pgc_linfun(unsigned char function)
+{
+    assert(pgc_resets == 1 && !pgc_table_saved);
+    pgc_line_function = function;
+}
+void pgc_linpat(unsigned int pattern) { assert(pgc_resets == 1 && !pgc_table_saved); pgc_line_pattern = (long)pattern; }
+void pgc_colmod(unsigned char mode)
+{
+    assert(pgc_resets == 1 && !pgc_table_saved && pgc_board_640a);
+    pgc_color_mode = mode;
+}
 void pgc_statistics(unsigned long *retries, unsigned long *misreads,
                     unsigned int *spacing, int *light)
 {
@@ -927,14 +978,16 @@ void pgc_resetf(void) { assert(!pgc_table_saved); ++pgc_resets; }
 /* FLAGRD 21 after RESETF: the whole screen, unless a profile says not. */
 int pgc_viewport(unsigned int *x1, unsigned int *x2, unsigned int *y1, unsigned int *y2)
 {
+    assert(pgc_area_row >= 0L); /* the drawing state comes first */
     assert(pgc_open_calls == 1 && pgc_close_calls == 0 && pgc_resets == 1);
     /* The IBM PGC's screen is 640 x 480; it is never asked. */
     assert(!pgc_ibm());
     ++sync_calls; ++pgc_sync_calls; ++pgc_viewport_calls;
-    if (pgc_timeout) return FALSE;
+    if (pgc_timeout) return -1;
+    if (pgc_no_flag21) return 0;
     *x1 = pgc_view_x1; *x2 = test_x2; *y1 = pgc_view_y1; *y2 = test_y2;
     if (pgc_view_differs && pgc_viewport_calls == 2U) *x2 = test_x2 - 16U;
-    return TRUE;
+    return 1;
 }
 void pgc_displa(unsigned char flag) { assert(flag <= 1U); pgc_display = flag; }
 void pgc_clears(unsigned char color) { assert(pgc_display == 0U); frame_cleared(color); }
@@ -1967,10 +2020,35 @@ static int pgc_run(const char *profile)
     board_absent = 1; pgc_profile = 1;
     /* Board types: the IBM ROM's 3, Matrox's 2 (PG-640A) and 0 (PG-1280
      * family); only Matrox boards answer FLAGRD 30. */
+    if (strcmp(profile, "pgc-cancel") == 0)
+    {
+        /* Escape or Ctrl-Break while the driver looks for a PGC. */
+        pgc_cancel_profile = 1;
+        drv_ext_init();
+        expected_board_error = 1;
+        if (setjmp(board_error) == 0)
+        {
+            drv_init(&argc, argv);
+            assert(!"An ended search must stop initialization");
+        }
+        expected_board_error = 0;
+        assert(strstr(board_message, "Stopped looking for a PGC") != NULL);
+        assert(pgc_open_calls == 1 && !mtx_initialized && fifo_bytes == 0U);
+        puts("PASS PGC search: a slow search is announced, and Escape or Ctrl-Break ends it before any command");
+        return 0;
+    }
     matrox_640 = strcmp(profile, "pg640a") == 0 || strcmp(profile, "pgc-badview") == 0 ||
                  strcmp(profile, "pgc-viewdiffer") == 0;
     pgc_board_640a = matrox_640 || strcmp(profile, "pgc-1280") == 0;
-    pgc_board_type = matrox_640 ? 2U : strcmp(profile, "pgc-1280") == 0 ? 0U : 3U;
+    pgc_board_type = matrox_640 ? 2U : strcmp(profile, "pgc-1280") == 0 ? 0U :
+                     strcmp(profile, "pgc-noflag21") == 0 ? 1U : 3U;
+    /* A compatible board (not IBM's: type 1, not Matrox: no FLAGRD 30)
+     * without flag 21 keeps 640 x 480. */
+    if (strcmp(profile, "pgc-noflag21") == 0)
+    {
+        pgc_no_flag21 = 1;
+        test_x2 = 1279U; test_y2 = 1023U;
+    }
     if (strcmp(profile, "pgc-1280") == 0)
     {
         test_x2 = 1279U; test_y2 = 1023U; test_width = 1280U; test_height = 1024U;
@@ -1998,10 +2076,16 @@ static int pgc_run(const char *profile)
     assert(mtx_pgc_display == 1U && mouse_resets > 0);
     assert(test_dos_vectors[0x23] != NULL && test_dos_vectors[0x24] != NULL);
     assert(strcmp(drv_name, pgc_board_type == 2U ? "Matrox PG-640A (PGC)" :
-                            pgc_board_type == 0U ? "Matrox PG-1280 (PGC)" : "IBM PGC") == 0);
+                            pgc_board_type == 0U ? "Matrox PG-1280 (PGC)" :
+                            pgc_board_type == 1U ? "PGC-compatible" : "IBM PGC") == 0);
     assert(mtx_width == test_width && mtx_height == test_height);
-    /* The IBM PGC is 640 x 480; other boards are asked twice. */
-    assert(pgc_viewport_calls == (pgc_ibm() ? 0U : 2U));
+    /* The IBM PGC is 640 x 480; other boards are asked twice, unless the
+     * first answer shows that the board has no flag 21. */
+    assert(pgc_viewport_calls == (pgc_ibm() ? 0U : pgc_no_flag21 ? 1U : 2U));
+    /* Solid fills and lines in replace mode, and on Matrox boards
+     * transparent backgrounds, whatever an earlier program left. */
+    assert(pgc_area_row == 0xFFFFL && pgc_line_function == 0L && pgc_line_pattern == 0xFFFFL);
+    assert(pgc_color_mode == (pgc_board_640a ? 1L : -1L));
     assert(pgc_spacing == (pgcwait_setting != NULL ? 16U : 9999U));
     puts("PASS PGC detection: without a LIB Shell board, a PGC-compatible board is opened, named, sized (an IBM PGC at 640 x 480, others from two agreeing RESETF viewports), its LUT saved and graphics shown");
     if (startup) { pgc_injected_code = 1U; fail_v3_projection = 1U; }
@@ -2167,7 +2251,9 @@ int main(int process_argc, char **process_argv)
                strcmp(process_argv[1], "pgc-badview") == 0 ||
                strcmp(process_argv[1], "pgc-viewdiffer") == 0 ||
                strcmp(process_argv[1], "pgc-outofstep") == 0 ||
-               strcmp(process_argv[1], "pgc-wait") == 0);
+               strcmp(process_argv[1], "pgc-wait") == 0 ||
+               strcmp(process_argv[1], "pgc-noflag21") == 0 ||
+               strcmp(process_argv[1], "pgc-cancel") == 0);
         return pgc_run(process_argv[1]);
     }
     if (board_absent)

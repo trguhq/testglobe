@@ -21,6 +21,14 @@
  * then a cold restart. */
 extern int pgc_open(void);
 extern unsigned int pgc_segment(void);
+/* While pgc_open() looks for a board, notice (if not NULL) is called once
+ * when the search has taken two seconds, since memory with no board behind
+ * it takes some seconds to give up on, and cancelled (if not NULL) at each
+ * wait; once it returns TRUE the search ends and pgc_open() fails, and
+ * pgc_search_cancelled() says so. */
+extern void pgc_set_search_hooks(void (*notice)(unsigned int segment),
+                                 int (*cancelled)(void));
+extern int pgc_search_cancelled(void);
 /* Fix the port 61h reads made before each access (PGCWAIT), instead of
  * starting at 2 and adapting; 0 adapts again. Call before pgc_open(). */
 extern void pgc_set_spacing(unsigned int reads);
@@ -49,7 +57,9 @@ extern unsigned int pgc_take_errors(void);
 /* Send FLAGRD flag and read its reply bytes; FALSE on timeout. */
 extern int pgc_flagrd(unsigned char flag, unsigned char *reply,
                       unsigned int bytes);
-/* FLAGRD 21: the viewport, whose RESETF default is the whole screen. */
+/* FLAGRD 21: the viewport, whose RESETF default is the whole screen.
+ * Returns 1 with it, 0 for a board that has no flag 21 (it answers only
+ * the FLAGRD 4 sent behind it), or -1 if communication failed. */
 extern int pgc_viewport(unsigned int *x1, unsigned int *x2,
                         unsigned int *y1, unsigned int *y2);
 /* DISPLA, then wait for the board to take it; an IBM PGC must also show
@@ -73,6 +83,14 @@ extern void pgc_lut(unsigned char index, unsigned char red,
                     unsigned char green, unsigned char blue);
 extern void pgc_lutsav(void);
 extern void pgc_lutint(unsigned char state);
+/* Drawing state that RESETF resets on the IBM PGC and PG-640A, set
+ * explicitly for boards that may not: AREAPT with every row the same,
+ * LINFUN (0 replace) and LINPAT. COLMOD (Matrox only; RESETF leaves it):
+ * 1 leaves pattern and text-cell backgrounds transparent. */
+extern void pgc_areapt(unsigned int row);
+extern void pgc_linfun(unsigned char function);
+extern void pgc_linpat(unsigned int pattern);
+extern void pgc_colmod(unsigned char mode);
 
 extern void pgc_vwport(int x1, int x2, int y1, int y2);
 extern void pgc_window(double x1, double x2, double y1, double y2);

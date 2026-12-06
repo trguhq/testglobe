@@ -45,6 +45,13 @@ fast PC can lose, so the words might not be put back. The PGC test changes a fla
 the communication area and sends commands. If neither board answers, the driver names
 both addresses and stops before drawing anything.
 
+Memory with no board behind it, which some other boards place at C6000h (see
+[Other boards](#other-boards-and-testglobe)), keeps the PGC test going through both
+restarts below, about 16 seconds an address. Once the search has taken two seconds,
+the driver prints `Waiting for a PGC at C600:0000 (Escape gives up)...` on stderr;
+Escape, Ctrl-C or Ctrl-Break then ends it, and the program stops with
+`Stopped looking for a PGC`.
+
 The byte at offset 3F8h of a PGC's communication area names the board. The PG-640A
 manual lists Matrox's types: 0 for the PG-1280, PG-1280A and PG-1280A/8, 1 for the
 PG-640, 2 for the PG-640A and 4 for the SM-640, with 3 "not used". The IBM PGC's ROM
@@ -66,7 +73,10 @@ screen is 640 × 480, and its ROM range-checks the viewport against 639 × 479. 
 PGC-compatible boards are asked: the driver reads the viewport with `FLAGRD 21` after
 `RESETF`, whose default viewport is the entire screen in both manuals, twice, since a
 misread size would put the globe off the screen. Answers that differ, or do not start
-at 0,0, keep 640 × 480. Sizes from 640 × 480 to 2048 × 2048 are accepted; a LIB Shell board
+at 0,0, keep 640 × 480. So does a board without flag 21: a `FLAGRD 4` follows each
+`FLAGRD 21`, and a board that answers only that one is known within two seconds,
+instead of stopping the program when its answer does not come. Any error it reports
+for the missing flag is dropped. Sizes from 640 × 480 to 2048 × 2048 are accepted; a LIB Shell board
 reporting anything else, or fewer than 256 colors, stops the program with the size
 it reported.
 
@@ -209,9 +219,19 @@ from its power-up entry and clear both flags when initialization ends; that also
 frees a board stuck in the middle of a command. After either restart, error reporting
 is enabled again. A board that fails all of this is left with its error-reporting
 flag restored, and the next address is tried. Memory that holds values but has no
-board behind it takes about 16 seconds to give up on. At startup the driver reads the
-displayed screen with `FLAGRD 5`, saves the board's LUT with `LUTSAV`, finds the
-screen size, shows graphics with `DISPLA 0` and enables error reporting.
+board behind it takes about 16 seconds to give up on.
+
+At startup the driver reads the displayed screen with `FLAGRD 5` and resets the
+board's flags with `RESETF`. Both manuals say `RESETF` sets a solid area pattern,
+replace mode and a solid line pattern, but AutoCAD's PGC driver still sends a solid
+`AREAPT` after it, and other compatible boards may need it, so the driver sends
+`AREAPT` (16 rows of FFFFh), `LINFUN 0` and `LINPAT FFFFh` too. The PG-640A's
+`RESETF` leaves Matrox's `COLMOD` alone; mode 0, which another program may have left,
+draws pattern and character-cell backgrounds in the `BCOLOR` color, which would put
+boxes behind the OSD's text, so a Matrox board also gets `COLMOD 1` (transparent
+backgrounds, the power-up default). The driver then saves the board's LUT with
+`LUTSAV`, finds the screen size, shows graphics with `DISPLA 0` and enables error
+reporting.
 
 ### IBM PGC on fast machines
 
@@ -369,6 +389,226 @@ DOS; the event loop then exits through the same cleanup as Escape, so board emul
 is restored. From DOS 3.1, critical disk errors (INT 24h) fail the
 DOS call instead of prompting on an invisible screen.
 
+## What other drivers show
+
+Other programs' drivers for these boards, and for boards like them, show how their
+makers drove them. The [hardware notes](https://github.com/trguhq/pgcimg/blob/develop/hardware.md)
+of [PGCIMG](https://github.com/trguhq/pgcimg), a picture viewer for the same boards,
+record two sets, examined by disassembly: Matrox's Windows 3.1 display drivers for
+the PG Series 1 boards, and AutoCAD Release 10's drivers for the PGC and boards like
+it. This section summarizes them and what testglobe takes from them. What PGCIMG
+found on real boards about bus timing is under
+[IBM PGC on fast machines](#ibm-pgc-on-fast-machines).
+
+### What testglobe takes from them
+
+| Finding | Source | In testglobe |
+| --- | --- | --- |
+| The LIB Shell command FIFO holds 4,096 words | Matrox's C binding source and Windows driver | groups of 145 fills; `MTXFIFO` |
+| FIFO words go to the board back to back | `IOPUTBUF.ASM` and the Windows driver | no spacing for LIB Shell command words |
+| A LIB Shell board decodes 8 KB or more from its segment | the Windows driver and its README | the memory exclusions under [Requirements](#requirements) |
+| One PGC driver gives the IBM PGC, HP 82960 and Matrox PG-640 the same bytes | AutoCAD's `DSPGC.DRV` | IBM's command forms for every board that is not Matrox's |
+| A solid area pattern follows `RESETF` | `DSPGC.DRV` | `AREAPT`, `LINFUN` and `LINPAT` (and Matrox's `COLMOD`) after `RESETF` |
+| A 4-byte coordinate is an integer word, then a fraction word | `DSPGC.DRV`, checked on IBM's firmware | how Reals are sent |
+| Some boards have plain memory at C6000h | Verticom's M-series | the search notice, and Escape ends the search |
+| The compatible boards' drivers send 2D commands only | AutoCAD's drivers | a known limitation (see [Other boards](#other-boards-and-testglobe)) |
+
+### Matrox's Windows 3.1 drivers
+
+Matrox's PG-Series Windows 3.1 display drivers (No. 1434-100, rev 1.00, January 1993:
+`PGX1_8P.DRV` for 8-bit boards, `PGX1_4P.DRV` for 4-bit ones) are built on Microsoft's
+Video Seven sample driver.
+
+- **No hidden commands.** Every LIB Shell opcode the driver sends is in the
+  *Command Reference*. Bit maps kept on the board use `LSCBM`, `LSSBM`, `LSFBM`,
+  `LSCPBMMS` and `LSRBM`; screen copies use `KRHWCPSS`; colors and raster operations
+  use `KRHWSFCOL`, `KRHWSBCOL`, `KRHWSTDEF` and `KRHWSBOP`; the cursor uses `KRGCEN`,
+  `KRGCDI` and `KRGCFR`. `KRIOSSMODE` only sets how raster data is byte- and
+  bit-swapped.
+- **The window.** The driver maps 12 KB from the board's segment. It finds the board
+  by trying C600h, then every 1 KB up to D000h, checking that the host interface's
+  address register steps after a read, and its README tells users to keep memory
+  managers off everything below C800h.
+- **The command FIFO** is mapped over 64 words, 320h–39Fh. The driver writes up to 64
+  words at a time with `REP MOVSW` (Matrox's DOS library writes 56) and keeps its own
+  count of free words. Only when that runs out does it read the FIFO count, through
+  the host interface at processor address 0018_0000h, until two reads agree. For bulk
+  transfers it takes 1000h words minus that count as the free space.
+- **Color pictures go straight into the frame buffer**, not through the FIFO. The
+  *Command Reference* describes this window under `KRHWSDIRECT` but leaves its
+  registers to a board manual. The driver sends `KRHWSDIRECT 10h` (8 bits a pixel,
+  planes 0 to 7) and `LSNOOP`, waits for the FIFO to empty and keeps the cursor
+  disabled or frozen. For each row y it writes y × 8 to PAGE, since a row is 2,048
+  bytes on these boards, and writes the row's pixels at 1000h + x.
+
+  | Offset | What it is |
+  | --- | --- |
+  | 1000h–1FFFh | the 4 KB video memory window |
+  | 3ACh (word) | PAGE: where the window starts in the frame buffer, in 256-byte units |
+  | 3AEh (byte) | MODE: bit 6 clear enables the window |
+
+testglobe takes the FIFO size and sends words back to back. It reads FIFO counts three
+times and keeps the last, as Matrox's DOS library does, rather than until two agree.
+It does not use the frame-buffer window, which helps only to write pixels; the globe
+is filled by the board.
+
+### AutoCAD Release 10
+
+AutoCAD Release 10 (Autodesk, 1989) came with display drivers for four boards like
+the PGC. None of them reads anything back from its board except to find it or to
+wait for it: no replies, errors, pixels or colors. None looks for an option ROM or
+calls the BIOS to reach the board.
+
+| Driver | Boards | Where the PC reaches the board | How a command is handed over | Commands |
+| --- | --- | --- | --- | --- |
+| `DSPGC.DRV` | IBM PGC, HP 82960, Matrox PG-640 | C6000h, 1 KB; no I/O ports | IBM's command FIFO, with pointers at 300h and 301h | IBM hex mode |
+| `DS1024.DRV` | VMI Image Manager 1024 | C6000h or C6400h, 1 KB; no I/O ports | always written at offset 0, with a count at 331h | IBM hex mode with 2-byte coordinates, plus VMI's own |
+| `DSVRTH.DRV` | Verticom H16, H256 | C6000h, 4 KB; no I/O ports | written at offset 0; a busy bit at FB0h, a request bit at FBFh | Verticom's own |
+| `DSVERT.DRV` | Verticom M16, M256 | BC000h, and CGA ports 3D8h and 3DAh | written at BC000h; a busy bit in 3DAh, a request bit in 3D8h | Verticom's own |
+
+#### IBM PGC, HP 82960 and Matrox PG-640 (`DSPGC.DRV`)
+
+One driver serves all three boards, and nothing in it tells them apart: each gets the
+same bytes. So the HP 82960 and the PG-640 take IBM's hex commands through the same
+communication area.
+
+- **The communication area is C600:0000, always.** The driver neither searches for it
+  nor checks that a board is there. It uses only the command FIFO (0–FFh) and its two
+  pointers, never the read-back or error FIFOs, and writes nothing else in the area.
+- **Sending.** The free space is (read − write) mod 256, or 256 when they are equal.
+  The driver waits until it is greater than the command's length, so a whole command
+  goes in at once and one byte always stays empty, copies the command in (in two
+  pieces if it wraps), then writes the new write pointer. testglobe keeps the same
+  empty byte, but also gives the board long commands in pieces, as PGCIMG does on real
+  boards.
+- **Start.** `CX` in ASCII switches the board to hex mode. Then come `RESETF`, `LUT`
+  for all 256 entries, `CLEARS`, the screen's areas (`VWPORT`, `AREAPT`, `FLOOD`),
+  `WINDOW 0 639 0 479` and `DISPLA 0`. Its exit, presumably, is `CLEARS 0` and
+  `DISPLA 1`.
+- **Coordinates.** `WINDOW 0 639 0 479` makes one unit one pel, with y up from the
+  bottom of the screen. The board's power-up window puts 0,0 at the middle of the
+  screen instead (−320 to 319 by −240 to 239); testglobe sets its own window before
+  drawing anything. A 4-byte coordinate is a 16-bit integer, then a 16-bit fraction,
+  each low byte first: `64 00 00 00` is 100, `00 00 64 00` is 0.0015. PGCIMG checked
+  both on IBM's firmware, and testglobe sends Reals this way.
+- **Colors.** AutoCAD's 256 colors are loaded with IBM's `LUT` at 4 bits a primary on
+  all three boards, the PG-640 included.
+
+Every command the driver sends, all in hex mode except the first:
+
+| Opcode | Name | Parameters | Purpose |
+| --- | --- | --- | --- |
+| `43 58 20` | `CX` (ASCII) | – | switch to hex mode, at the start |
+| 04 | `RESETF` | – | at the start |
+| 06 | `COLOR` | color (1 byte) | the drawing color |
+| 07 | `FLOOD` | color (1 byte) | fill the current viewport: clearing the drawing area, menu or status line |
+| 08 | `POINT` | – | one pel at the current point, with `LINFUN 1` |
+| 0F | `CLEARS` | color (1 byte) | clear the screen |
+| 10 | `MOVE` | x, y (4 bytes each) | set the current point |
+| 28 | `DRAW` | x, y (4 bytes each) | line from the current point |
+| 35 | `RECTR` | width, height (4 bytes each) | filled box from the current point (with `PRMFIL 1`): the menu highlight, drawn with `LINFUN 1` |
+| 80 | `TEXT` | a string in `"` quotes | menu and status text, 8 pels a character; a `"` in the text goes as `80 27 22 27`, in `'` quotes |
+| B2 | `VWPORT` | x1, x2, y1, y2 (2 bytes each) | select the drawing area, the menu, the status line or the whole screen |
+| B3 | `WINDOW` | x1, x2, y1, y2 (4 bytes each) | 0 639 0 479, once |
+| D0 | `DISPLA` | 0 or 1 (1 byte) | 0 shows the graphics, 1 the CGA emulator (AutoCAD's text screen) |
+| E7 | `AREAPT` | 32 bytes | the fill pattern, always solid (all FFh) |
+| E9 | `PRMFIL` | 0 or 1 (1 byte) | 1 around `RECTR`, then 0 |
+| EA | `LINPAT` | pattern (2 bytes) | FFFFh solid; CCCCh or 3333h for highlighted (dashed) lines |
+| EB | `LINFUN` | 0 or 1 (1 byte) | 0 for drawing; 1 (complement) for rubber-band lines, cursor pels and the menu highlight, which drawing again erases |
+| EE | `LUT` | index, red, green, blue (1 byte each; 0–15) | AutoCAD's 256 colors |
+
+#### VMI Image Manager 1024 (`DS1024.DRV`)
+
+The Image Manager takes IBM's hex commands at C6000h, but they reach it another way,
+and it has commands and screen sizes of its own.
+
+- **Finding the board.** The driver writes 0Ah to C600:03DBh and reads it back, then
+  does the same with A0h; if either fails, it tries C640:03DBh. It then reads a type
+  byte at 3FAh: 02h is the 1024 × 800 mode, 06h the 640 × 480 mode. Anything else, or
+  no RAM at either address, gives "VMI IMAGE MANAGER not present".
+- **Start.** It writes FFh to 307h, IBM's warm restart flag, and waits for the board
+  to set it back to 0. It then writes 01h to 330h, whose purpose is unknown; it is
+  probably what makes the board take commands as described next.
+- **Sending.** The driver never writes a write pointer. It reads the byte at 331h,
+  the number of bytes still waiting, takes FFh minus that as the free space, and
+  writes as much of the command as fits at offset 0, then the next piece at offset 0
+  again. Offsets 0–FEh seem to be the input of a 255-byte queue. IBM's pointers are
+  still there: before moving the hardware cursor, the driver waits until 300h and
+  301h are equal.
+- **Numbers are 2 bytes**, low byte first, even for `MOVE`, `DRAW`, `RECT`, `RECTR`,
+  `POLY` and `WINDOW`, where the IBM PGC takes 4. Something in the start sequence may
+  select that (`E4 01` or `4E`, perhaps).
+- **Screens and colors.** With one screen, `DISPLA 1` shows AutoCAD's text screen (the
+  board's CGA emulation) and `DISPLA 0` the graphics. 256 colors come from 8 bits a
+  primary, loaded with `E6`, Matrox's `LUTX`.
+
+The start sequence is `CX`, `RESETF`, `CLEARS 0`, 256 × `E6`, `E4 01`, `4E`, `TSIZE`,
+`B4 2`, `CLEARS` with the background color, the screen's areas, then `DISPLA 0`.
+Besides IBM's commands with 2-byte numbers (`WAIT`, `COLOR`, `FLOOD`, `POINT`,
+`CLEARS`, `MOVE`, `DRAW`, `POLY`, `RECT`, `RECTR`, `TSIZE`, `VWPORT`, `WINDOW`,
+`DISPLA`, `AREAPT`, `PRMFIL`, `LINPAT`, `LINFUN`) and `LUTX`, the driver sends VMI's
+own:
+
+| Opcode | Parameters | Purpose |
+| --- | --- | --- |
+| 1D | x, y (2 bytes each) | move the hardware cursor (crosshairs) |
+| 4E | width, height (2 bytes each), then 08h and 01h | at the start, with 1024 × 800 or 640 × 480; perhaps the screen format, at 8 bits a pel |
+| 6C | 0 or 1 (1 byte) | 1 on entering the drawing area, 0 on leaving it, after the cursor is turned off; unknown |
+| 88 | n (1 byte, at most 85), then n characters | text at the current point, in the current color; `"` is turned into `'` first |
+| B4 | n (always 2), then x1, x2, y1, y2 (2 bytes each) | defines window n: the drawing area, and an area around the cursor for AutoCAD's hardware zoom |
+| E2 | 0; or 1, then width, height (2 bytes each) | the hardware cursor: off, or crosshairs spanning the screen |
+| E4 | 1 (1 byte) | at the start; unknown |
+
+#### Verticom H-series and M-series (`DSVRTH.DRV`, `DSVERT.DRV`)
+
+Verticom's boards are not PGCs at this level, although the H-series sits at C6000h
+too: they have no FIFOs, a handshake of their own and their own commands. Both series
+take the same commands, with 2-byte numbers and coordinates in pels from the bottom
+left, one command at a time, and the drivers have no timeouts and do not look for the
+board.
+
+| Series | Where | What it is |
+| --- | --- | --- |
+| H16, H256 (1024 × 768) | C6000h–C6EFFh | the command buffer, written only from offset 0, up to 3,840 bytes |
+| | C6FB0h, bit 4 | the board's busy/acknowledge flag |
+| | C6FBFh, bit 6 | "command ready", from the PC |
+| M16, M256 (640 × 480) | BC000h | the command mailbox, up to 192 bytes; on a real CGA a mirror of B8000h |
+| | port 3DAh, bit 4 (CGA status) | the board's busy/acknowledge flag |
+| | port 3D8h, bit 6 (CGA mode control) | "command ready", from the PC, keeping the CGA mode's other bits |
+
+To send a command, the driver waits until the busy bit is 0, copies the command in,
+sets "command ready", waits until the busy bit is 1 and clears "command ready".
+PGCIMG's notes list every Verticom command the drivers send.
+
+### Other boards and testglobe
+
+What these drivers mean for boards testglobe has not been tried on:
+
+- **HP 82960 and Matrox PG-640.** AutoCAD gives both IBM's commands through IBM's
+  FIFO, so testglobe should find them. A PG-640 (type 1) that answers `FLAGRD 30`
+  gets Matrox's command forms, otherwise IBM's. An HP 82960 that leaves IBM's
+  self-test results is driven as an IBM PGC; otherwise it is named
+  `PGC-compatible`, gets IBM's forms and is asked for its viewport (a board without
+  flag 21 keeps 640 × 480).
+- **VMI Image Manager 1024.** testglobe drives it like any PGC-compatible board:
+  through IBM's FIFO, with 330h left alone, 4-byte coordinates and IBM's 4-bit `LUT`.
+  It does not use the type byte at 3FAh. (PGCIMG 0.1.20 uses that byte for the screen
+  size and gives the board `LUTX` colors, but sends no 4-byte coordinates, so the
+  2-byte question does not arise for it.) Whether the board takes commands through
+  IBM's FIFO, and takes 4-byte coordinates there, is unknown; if not, testglobe does
+  not find it or draws wrongly.
+- **Verticom H-series and M-series.** Not PGC-compatible: testglobe finds no board.
+  The PGC test's bytes land harmlessly in the H-series' command buffer, since the
+  board acts only when bit 6 of FBFh is set, which testglobe never touches, or in the
+  M-series' RAM at C6000h, which plays no part in its interface. Either way the memory
+  keeps what is written, so the search takes about 16 seconds an address, with the
+  notice after two seconds; Escape ends it.
+- **The 3D commands.** testglobe's board transforms use `PROJCT`, `DISTAN`, `CLIPH`,
+  `CLIPY`, `MDORG`, `MDROTZ`, `VWRPT`, `VWROTX` and `POLY3`, which the IBM and PG-640A
+  manuals document, but none of AutoCAD's drivers sends them, so other compatible
+  boards may not have them. Such a board reports error 6 (opcode not recognized),
+  which stops the program at startup.
+
 ## Validation
 
 See the [Matrox checks](testing.md#matrox-libshell-and-pgc). Native validation
@@ -386,7 +626,8 @@ and a PG-640A; testglobe itself is tested against simulated boards and a command
 recorder only. Hardware still needs to confirm the communication-area probe and the
 switch to hexadecimal commands, the spacing and checking on a fast machine and what
 they cost per frame, the IBM display flags and the cold restart after lost contact,
-the Matrox identification and its `LUTX` and two-byte `PROJCT`, whether a PG-1280's
+the Matrox identification and its `LUTX`, two-byte `PROJCT` and `COLMOD`, the search
+notice and Escape on a machine with memory but no board at C6000h, whether a PG-1280's
 `RESETF` viewport is its whole screen, the frame synchronization's speed, and the 3D
 projection, which `S` should leave unchanged in size and position. Screens above
 640 × 480 are tested only in the recorder. The 4,096-word FIFO default still needs a
