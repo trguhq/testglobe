@@ -1,6 +1,7 @@
 # Matrox LibShell and PGC
 
-The Matrox driver draws the globe on two kinds of graphics boards, from one DOS
+The Matrox LibShell and PGC driver covers all 1980s era 3D cards (pre-TIGA) as they are
+documented. Currently, it draws the globe on two kinds of graphics boards, from one DOS
 program: Matrox's PG Series 1 boards running Matrox's LIB Shell software (shown as
 `LibShell` on the status line), and boards compatible with the IBM Professional
 Graphics Controller (PGC), such as the IBM PGC itself and the Matrox PG-640A. Both
